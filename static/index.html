@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SINBA Urgencias · Captura Directa PDF</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230284c7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Segoe UI,sans-serif' font-weight='800' font-size='14' fill='%23ffffff'%3ES2%3C/text%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("sinba_theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "light" || saved === "dark" ? saved : (prefersDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">S2</div>
+        <div>
+          <h1 class="brand-title">SINBA Urgencias · Captura PDF</h1>
+          <p class="brand-sub">Extracción directa de Hoja Diaria · Ollama + Edge CDP (9222)</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <div class="status-pill" id="pill-edge" title="Estado de Microsoft Edge en puerto 9222">
+          <span class="dot"></span>
+          <span id="pill-edge-text">Edge 9222...</span>
+        </div>
+        <button class="btn btn-xs btn-ghost hidden" id="btn-launch-edge" title="Abrir Edge con --remote-debugging-port=9222">
+          Abrir Edge
+        </button>
+
+        <div class="status-pill" id="pill-sinba" title="Pestaña activa de sinba.salud.gob.mx">
+          <span class="dot"></span>
+          <span id="pill-sinba-text">SINBA...</span>
+        </div>
+
+        <div class="status-pill" id="pill-ollama" title="Estado de Ollama local en puerto 11434">
+          <span class="dot"></span>
+          <span id="pill-ollama-text">Ollama...</span>
+        </div>
+
+        <select id="select-ollama-model" class="select-compact" title="Modelo local de Ollama"></select>
+
+        <button class="version-pill-btn" id="btn-open-updates" title="Versión y actualizaciones del sistema">
+          <span id="version-pill-text">v1.0.0</span>
+        </button>
+
+        <button class="btn btn-xs btn-secondary" id="btn-toggle-theme" title="Cambiar entre Modo Claro y Modo Oscuro">
+          🌙 Modo oscuro
+        </button>
+
+        <button class="btn btn-xs btn-secondary" id="btn-refresh-status" title="Refrescar estado de Edge y Ollama">
+          ↻ Estado
+        </button>
+        <button class="btn btn-xs btn-secondary" id="btn-open-reglas">
+          Reglas SINBA
+        </button>
+        <button class="btn btn-xs btn-secondary" id="btn-toggle-chat" title="Mostrar u ocultar panel de chat Ollama">
+          Chat IA
+        </button>
+      </div>
+    </header>
+
+    <!-- AUTO-UPDATE NOTIFICATION BANNER -->
+    <div class="update-banner hidden" id="update-banner">
+      <div class="update-banner-left">
+        <span class="badge badge-cyan" id="update-banner-ver">Nueva versión disponible</span>
+        <span id="update-banner-notes">Hay una actualización lista para instalar.</span>
+      </div>
+      <div class="update-banner-actions">
+        <button class="btn btn-xs btn-primary" id="btn-update-now">⬇ Actualizar ahora</button>
+        <button class="btn btn-xs btn-secondary" id="btn-banner-upload-zip">📦 Cargar .zip manual</button>
+        <button class="btn btn-xs btn-ghost" id="btn-dismiss-update" title="Ocultar aviso">✕</button>
+      </div>
+    </div>
+    <input type="file" id="input-update-zip" accept=".zip,application/zip" hidden />
+
+    <!-- MAIN 2-COLUMN WORKSPACE -->
+    <div class="workspace" id="workspace">
+      <main class="main-panel">
+        <!-- PDF UPLOAD + MANDATORY FOLIO INICIAL -->
+        <section class="card loader-card">
+          <div class="loader-header">
+            <div>
+              <h2>1. Cargar Hoja Diaria PDF y Folio Consecutivo de Estadística</h2>
+              <p class="hint">
+                <span class="badge badge-warn">Regla crítica</span>
+                El campo <code>FOLIO:</code> impreso en el PDF se <strong>ignora por completo</strong>.
+                El folio de 8 dígitos se calcula como <code>MM + AA + 0 + consecutivo</code> usando el número inicial de Estadística.
+              </p>
+            </div>
+            <div class="folio-preview-box" id="folio-preview-box">
+              <span class="preview-label">Vista previa 1.er folio</span>
+              <span class="preview-value mono" id="folio-preview-val">MMAA0---</span>
+            </div>
+          </div>
+
+          <div class="loader-grid">
+            <!-- Consecutivo inicial OBLIGATORIO -->
+            <div class="field-group folio-required-box">
+              <label for="input-folio-inicial">
+                Consecutivo inicial de Estadística <span class="req-star">* OBLIGATORIO</span>
+              </label>
+              <input
+                type="number"
+                id="input-folio-inicial"
+                min="1"
+                max="9999"
+                step="1"
+                placeholder="Ej. 172"
+                autocomplete="off"
+                required
+              />
+              <small class="field-help">Asigna 172, 173, 174... página por página (editable en tabla).</small>
+            </div>
+
+            <!-- Dropzone / Archivo PDF -->
+            <div class="field-group">
+              <label>Archivo PDF de Hoja Diaria</label>
+              <div class="dropzone" id="pdf-dropzone">
+                <input type="file" id="input-pdf-file" accept=".pdf,application/pdf" hidden />
+                <div class="dropzone-content">
+                  <span class="dropzone-icon">PDF</span>
+                  <div class="dropzone-text">
+                    <strong id="selected-pdf-label">Arrastra un PDF aquí o haz clic para seleccionar</strong>
+                    <span>Soporta <code>reporteJEstadisticas.pdf</code>, <code>BLAKE 2 DIC.pdf</code>, etc.</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- PDF local rápido + Botón procesar -->
+            <div class="field-group loader-actions-col">
+              <label for="select-local-pdf">O elige un PDF de la carpeta</label>
+              <select id="select-local-pdf">
+                <option value="">— Seleccionar PDF local —</option>
+              </select>
+              <button class="btn btn-primary btn-full" id="btn-process-pdf">
+                Procesar PDF y Generar Folios
+              </button>
+            </div>
+          </div>
+          <div class="inline-error hidden" id="loader-error"></div>
+        </section>
+
+        <!-- BATCH SUMMARY & TOOLBAR -->
+        <section class="card batch-card" id="batch-section">
+          <div class="batch-top">
+            <div class="batch-title-wrap">
+              <h2 id="batch-filename">Sin PDF cargado</h2>
+              <span class="badge badge-neutral" id="batch-meta">Carga un PDF para iniciar</span>
+            </div>
+
+            <div class="kpi-strip">
+              <div class="kpi"><span class="kpi-num" id="kpi-total">0</span><span class="kpi-lbl">Páginas</span></div>
+              <div class="kpi kpi-ready"><span class="kpi-num" id="kpi-listos">0</span><span class="kpi-lbl">Listos</span></div>
+              <div class="kpi kpi-warn"><span class="kpi-num" id="kpi-pendientes">0</span><span class="kpi-lbl">Pendientes</span></div>
+              <div class="kpi kpi-manual"><span class="kpi-num" id="kpi-manual">0</span><span class="kpi-lbl">Rev. Manual</span></div>
+              <div class="kpi kpi-done"><span class="kpi-num" id="kpi-llenados">0</span><span class="kpi-lbl">Llenados</span></div>
+            </div>
+          </div>
+
+          <div class="batch-toolbar">
+            <div class="filter-group">
+              <button class="chip active" data-filter="todos">Todos</button>
+              <button class="chip" data-filter="Pendiente">Pendientes</button>
+              <button class="chip" data-filter="Requiere revisión manual">Rev. manual</button>
+              <button class="chip" data-filter="Listo">Listos</button>
+              <button class="chip" data-filter="Llenado">Llenados</button>
+              <button class="chip" data-filter="alertas">Con alertas</button>
+            </div>
+
+            <div class="toolbar-right">
+              <input type="search" id="input-search" class="search-input" placeholder="Buscar paciente, folio, CIE-10 o médico..." />
+              <div class="reseq-inline" title="Recalcular consecutivos de todo el lote desde un número nuevo">
+                <input type="number" id="input-reseq-base" min="1" max="9999" placeholder="Desde #" />
+                <button class="btn btn-xs btn-secondary" id="btn-reseq-all">Renumerar</button>
+              </div>
+              <button class="btn btn-xs btn-accent" id="btn-audit-all" title="Auditar todos los expedientes con Ollama local">
+                ✦ Auditar lote IA
+              </button>
+              <button class="btn btn-xs btn-danger-ghost" id="btn-clear-session" title="Vaciar lote actual">
+                Limpiar
+              </button>
+            </div>
+          </div>
+
+          <!-- FILL SAFETY NOTICE -->
+          <div class="safety-banner">
+            <div class="safety-text">
+              <span>🛡️</span>
+              <div>
+                <strong>Llenado controlado en Edge:</strong>
+                <span id="safety-mode-desc">
+                  Busca/valida Paciente con parada segura si no aparece o faltan datos, selecciona médico por CURP, omite Procedimientos/Medicamentos/Especialidades y <strong>se detiene siempre antes de <code>#bt_guardar</code></strong>.
+                </span>
+              </div>
+            </div>
+            <div class="safety-controls">
+              <label class="toggle-beta" title="Activado: busca/valida Paciente (CURP o Nombre+F.Nac.) y se detiene si requiere intervención humana. Desactivado: omite por completo el modal de Paciente.">
+                <input type="checkbox" id="chk-include-patient" checked />
+                <span class="toggle-track"></span>
+                <span class="toggle-label">Incluir Paciente <span class="badge badge-cyan">Beta</span></span>
+              </label>
+              <label class="checkbox-inline" title="Volver a seleccionar el médico aunque ya coincida en la cabecera de SINBA">
+                <input type="checkbox" id="chk-force-prof" />
+                <span>Forzar médico</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- TABLE -->
+          <div class="table-wrap">
+            <table class="patients-table">
+              <thead>
+                <tr>
+                  <th style="width: 44px;">Pág</th>
+                  <th style="width: 158px;">Consec. / Folio</th>
+                  <th>Paciente y Médico</th>
+                  <th style="width: 150px;">Ingreso → Alta</th>
+                  <th>Estancia (PDF real)</th>
+                  <th>CIE-10 y Causa Ext.</th>
+                  <th style="width: 118px;">Estado</th>
+                  <th style="width: 196px;">Acciones</th>
+                </tr>
+              </thead>
+              <tbody id="patients-tbody">
+                <tr>
+                  <td colspan="8" class="empty-state">
+                    Ingresa el <strong>folio consecutivo inicial</strong> y selecciona un PDF de Hoja Diaria para comenzar.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <!-- RIGHT SIDEBAR: OLLAMA CHAT -->
+      <aside class="chat-panel" id="chat-panel">
+        <div class="chat-header">
+          <div>
+            <h3>Copiloto Ollama</h3>
+            <p class="chat-sub" id="chat-model-label">Conectado a localhost:11434</p>
+          </div>
+          <button class="btn btn-xs btn-ghost" id="btn-clear-chat" title="Limpiar conversación">Limpiar</button>
+        </div>
+
+        <div class="chat-context" id="chat-context-card">
+          <div class="ctx-label">Expediente en contexto</div>
+          <div class="ctx-value" id="chat-context-value">Ningún expediente seleccionado</div>
+        </div>
+
+        <div class="chat-quick-prompts">
+          <button class="quick-btn" data-prompt="Audita este expediente contra las reglas de captura SINBA y dime si hay algo que corregir.">Auditar expediente</button>
+          <button class="quick-btn" data-prompt="¿Aplica Causa Externa (X589 / SE DESCONOCE / 9999) para este diagnóstico CIE-10 y por qué?">¿Causa externa?</button>
+          <button class="quick-btn" data-prompt="Revisa si Tipo de urgencia, Motivo de atención, Tipo de cama y Alta por son coherentes con el diagnóstico.">Revisar estancia</button>
+          <button class="quick-btn" data-prompt="¿Qué campos debo revisar manualmente antes de presionar Guardar en SINBA?">Checklist manual</button>
+        </div>
+
+        <div class="chat-messages" id="chat-messages">
+          <div class="msg msg-assistant">
+            <div class="msg-role">Ollama · Auditor SINBA</div>
+            <div class="msg-body">
+              Hola. Selecciona cualquier paciente de la tabla para consultarme dudas sobre las reglas SINBA, verificar causa externa (S, T, U, V) o pedirme ajustes directos al expediente.
+            </div>
+          </div>
+        </div>
+
+        <form class="chat-input-form" id="chat-form">
+          <textarea
+            id="chat-input"
+            rows="2"
+            placeholder="Pregunta sobre el expediente o pide un ajuste (Enter para enviar)..."
+          ></textarea>
+          <button type="submit" class="btn btn-primary" id="btn-send-chat">Enviar</button>
+        </form>
+      </aside>
+    </div>
+  </div>
+
+  <!-- SLIDE-OVER EDITOR MODAL -->
+  <div class="drawer-backdrop hidden" id="editor-backdrop">
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="editor-title">
+      <div class="drawer-header">
+        <div>
+          <h2 id="editor-title">Editar expediente</h2>
+          <p class="drawer-sub" id="editor-subtitle"></p>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btn-close-editor">✕ Cerrar</button>
+      </div>
+
+      <div class="drawer-body">
+        <div id="editor-pause-box" class="pause-box hidden"></div>
+        <div id="editor-alerts-box" class="alerts-stack"></div>
+        <div id="editor-audit-box" class="audit-box hidden"></div>
+        <div id="editor-fill-box" class="fill-box hidden"></div>
+
+        <form id="editor-form" class="editor-grid">
+          <div class="section-divider">Folio de Estadística y Estado (Folio PDF ignorado)</div>
+
+          <div class="field-group">
+            <label for="ed-consecutivo">Consecutivo Estadística *</label>
+            <input type="number" id="ed-consecutivo" min="1" max="9999" required />
+          </div>
+          <div class="field-group">
+            <label for="ed-folio">Folio calculado (8 dígitos)</label>
+            <input type="text" id="ed-folio" class="mono" readonly />
+          </div>
+          <div class="field-group">
+            <label for="ed-estado">Estado</label>
+            <select id="ed-estado">
+              <option value="Pendiente">Pendiente</option>
+              <option value="Requiere revisión manual">Requiere revisión manual</option>
+              <option value="Listo">Listo</option>
+              <option value="Llenado">Llenado</option>
+            </select>
+          </div>
+
+          <div class="section-divider">Datos del Paciente y Domicilio (Flujo Beta · Sin inventar faltantes)</div>
+
+          <div class="field-group span-2">
+            <label for="ed-paciente">Nombre completo del paciente</label>
+            <input type="text" id="ed-paciente" />
+          </div>
+          <div class="field-group">
+            <label for="ed-curp-paciente">CURP paciente <span id="ed-curp-badge" class="badge badge-neutral"></span></label>
+            <input type="text" id="ed-curp-paciente" class="mono" maxlength="18" placeholder="Vacía si genérica" />
+          </div>
+
+          <div class="field-group">
+            <label for="ed-fecha-nac">Fecha de nacimiento</label>
+            <input type="text" id="ed-fecha-nac" class="mono" placeholder="DD/MM/AAAA" />
+          </div>
+          <div class="field-group">
+            <label for="ed-sexo">Sexo biológico <span id="ed-sexo-fuente" class="badge badge-neutral"></span></label>
+            <select id="ed-sexo"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-edad">Edad cumplida</label>
+            <input type="text" id="ed-edad" />
+          </div>
+
+          <div class="field-group">
+            <label for="ed-entidad-nac">Entidad de nacimiento</label>
+            <input type="text" id="ed-entidad-nac" />
+          </div>
+          <div class="field-group">
+            <label for="ed-derechohabiencia">Derechohabiencia / Afiliación</label>
+            <select id="ed-derechohabiencia"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-lgbt">Comunidad LGBT+ (PDF exacto)</label>
+            <select id="ed-lgbt"></select>
+          </div>
+
+          <div class="field-group">
+            <label for="ed-dom-entidad">Entidad residencia</label>
+            <input type="text" id="ed-dom-entidad" />
+          </div>
+          <div class="field-group">
+            <label for="ed-dom-municipio">Municipio</label>
+            <input type="text" id="ed-dom-municipio" />
+          </div>
+          <div class="field-group">
+            <label for="ed-dom-localidad">Localidad</label>
+            <input type="text" id="ed-dom-localidad" />
+          </div>
+
+          <div class="field-group">
+            <label for="ed-dom-cp">Código Postal</label>
+            <input type="text" id="ed-dom-cp" class="mono" maxlength="5" />
+          </div>
+          <div class="field-group">
+            <label for="ed-dom-vialidad">Nombre de vialidad</label>
+            <input type="text" id="ed-dom-vialidad" />
+          </div>
+          <div class="field-group">
+            <label for="ed-dom-numext">Núm. exterior</label>
+            <input type="text" id="ed-dom-numext" class="mono" />
+          </div>
+
+          <div class="field-group span-2">
+            <label for="ed-dom-asentamiento">Nombre de asentamiento / colonia</label>
+            <input type="text" id="ed-dom-asentamiento" />
+          </div>
+          <div class="field-group">
+            <label for="ed-dom-telefono">Teléfono</label>
+            <input type="text" id="ed-dom-telefono" class="mono" />
+          </div>
+
+          <div class="section-divider">Profesional (Prioridad CURP en SINBA)</div>
+
+          <div class="field-group span-2">
+            <label for="ed-medico">Médico responsable *</label>
+            <input type="text" id="ed-medico" required />
+          </div>
+          <div class="field-group">
+            <label for="ed-curp-medico">CURP del médico</label>
+            <input type="text" id="ed-curp-medico" class="mono" maxlength="18" />
+          </div>
+
+          <div class="section-divider">Estancia y Fechas (Valores reales de la hoja PDF)</div>
+
+          <div class="field-group">
+            <label for="ed-fecha-ingreso">Fecha de ingreso (DD/MM/AAAA) *</label>
+            <input type="text" id="ed-fecha-ingreso" class="mono" placeholder="DD/MM/AAAA" required />
+          </div>
+          <div class="field-group">
+            <label for="ed-hora-ingreso">Hora de ingreso (HH:MM) *</label>
+            <input type="text" id="ed-hora-ingreso" class="mono" placeholder="HH:MM" required />
+          </div>
+          <div class="field-group">
+            <label for="ed-fecha-alta">Fecha de alta (DD/MM/AAAA) *</label>
+            <input type="text" id="ed-fecha-alta" class="mono" placeholder="DD/MM/AAAA" required />
+          </div>
+          <div class="field-group">
+            <label for="ed-hora-alta">Hora de alta (HH:MM) *</label>
+            <input type="text" id="ed-hora-alta" class="mono" placeholder="HH:MM" required />
+          </div>
+
+          <div class="field-group">
+            <label for="ed-tipo-urgencia">Tipo de urgencia *</label>
+            <select id="ed-tipo-urgencia"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-motivo-atencion">Motivo de atención *</label>
+            <select id="ed-motivo-atencion"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-tipo-cama">Tipo de cama *</label>
+            <select id="ed-tipo-cama"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-alta-por">Alta por (enviado a) *</label>
+            <select id="ed-alta-por"></select>
+          </div>
+          <div class="field-group span-2">
+            <label for="ed-mujer-edad-fertil">Mujer en edad fértil</label>
+            <select id="ed-mujer-edad-fertil"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-semanas-gestacion">Semanas de gestación</label>
+            <input type="number" id="ed-semanas-gestacion" class="mono" min="1" max="45" placeholder="Ej. 41" />
+          </div>
+
+          <div class="field-group">
+            <label for="ed-atencion-prehosp">Atención prehospitalaria</label>
+            <select id="ed-atencion-prehosp"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-traslado">Traslado transitorio</label>
+            <select id="ed-traslado"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-indigena">¿Se considera indígena?</label>
+            <select id="ed-indigena"></select>
+          </div>
+          <div class="field-group">
+            <label for="ed-afromexicano">¿Se considera afromexicano?</label>
+            <select id="ed-afromexicano"></select>
+          </div>
+
+          <div class="section-divider">Diagnóstico Principal (CIE-10) y Causa Externa</div>
+
+          <div class="field-group">
+            <label for="ed-cie10">Código CIE-10 principal *</label>
+            <input type="text" id="ed-cie10" class="mono" required />
+          </div>
+          <div class="field-group span-2">
+            <label for="ed-descripcion-cie">Descripción de la afección principal *</label>
+            <input type="text" id="ed-descripcion-cie" required />
+          </div>
+
+          <div class="field-group">
+            <label for="ed-hoja-violencia">Hoja violencia/lesión (PDF)</label>
+            <select id="ed-hoja-violencia">
+              <option value="NO">NO</option>
+              <option value="SI">SI</option>
+            </select>
+          </div>
+          <div class="field-group span-2">
+            <label for="ed-causa-pdf">Causa externa descrita en PDF (referencia)</label>
+            <input type="text" id="ed-causa-pdf" />
+          </div>
+
+          <div class="ce-rule-box span-3" id="ed-ce-rule-box">
+            <div class="ce-rule-title" id="ed-ce-status">Regla Causa Externa SINBA (Capítulos S, T, U, V)</div>
+            <div class="ce-rule-fields">
+              <div class="field-group">
+                <label for="ed-ce-codigo">Código CIE Causa Ext.</label>
+                <input type="text" id="ed-ce-codigo" class="mono" placeholder="X589" />
+              </div>
+              <div class="field-group">
+                <label for="ed-ce-desc">Descripción Causa Ext.</label>
+                <input type="text" id="ed-ce-desc" placeholder="SE DESCONOCE" />
+              </div>
+              <div class="field-group">
+                <label for="ed-ce-folio">Folio Hoja Lesión</label>
+                <input type="text" id="ed-ce-folio" class="mono" placeholder="9999" />
+              </div>
+            </div>
+          </div>
+
+          <div class="field-group span-3">
+            <div class="ref-patient-bar" id="ed-patient-ref"></div>
+          </div>
+        </form>
+      </div>
+
+      <div class="drawer-footer">
+        <button class="btn btn-secondary" id="btn-editor-audit">✦ Auditar con Ollama</button>
+        <div class="drawer-footer-right">
+          <button class="btn btn-secondary" id="btn-editor-save">Guardar cambios</button>
+          <button class="btn btn-amber hidden" id="btn-editor-resume">↻ Reanudar Urgencia</button>
+          <button class="btn btn-emerald" id="btn-editor-fill">▶ Llenar en Edge (sin guardar)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- REGLAS MODAL -->
+  <div class="modal-backdrop hidden" id="reglas-backdrop">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h2>Reglas de Captura SINBA (<code>reglas_de_captura_sinba.md</code>)</h2>
+        <button class="btn btn-xs btn-ghost" id="btn-close-reglas">✕ Cerrar</button>
+      </div>
+      <pre class="reglas-pre" id="reglas-content">Cargando...</pre>
+    </div>
+  </div>
+
+  <!-- UPDATES MODAL -->
+  <div class="modal-backdrop hidden" id="updates-backdrop">
+    <div class="modal-box modal-box-sm">
+      <div class="modal-header">
+        <h2>Versión y Actualizaciones</h2>
+        <button class="btn btn-xs btn-ghost" id="btn-close-updates">✕ Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <div class="update-info-grid">
+          <div class="info-tile">
+            <div class="info-tile-lbl">Versión instalada</div>
+            <div class="info-tile-val mono" id="upd-local-ver">v1.0.0</div>
+          </div>
+          <div class="info-tile">
+            <div class="info-tile-lbl">Versión remota (GitHub)</div>
+            <div class="info-tile-val mono" id="upd-remote-ver">—</div>
+          </div>
+        </div>
+        <div class="alert-item alert-info" id="upd-status-msg">
+          Comprobando estado de actualizaciones...
+        </div>
+        <div class="field-help">
+          Las actualizaciones reemplazan únicamente archivos de código (<code>.py</code>, <code>.md</code>, <code>requirements.txt</code> y <code>static/</code>) y <strong>conservan intactos</strong> <code>sesion_actual.json</code>, <code>config_actualizacion.json</code> y <code>edge_perfil_sinba</code>.
+        </div>
+        <div class="update-modal-actions">
+          <button class="btn btn-xs btn-secondary" id="btn-modal-check-updates">↻ Buscar actualizaciones</button>
+          <button class="btn btn-xs btn-primary hidden" id="btn-modal-update-now">⬇ Actualizar ahora</button>
+          <button class="btn btn-xs btn-emerald" id="btn-modal-upload-zip">📦 Cargar .zip manual</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RESTART OVERLAY -->
+  <div class="modal-backdrop hidden" id="restart-overlay">
+    <div class="restart-card">
+      <h3 id="restart-title">Aplicando actualización...</h3>
+      <p id="restart-msg">Reemplazando archivos de código y reiniciando el servidor local. Esta página se recargará automáticamente.</p>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
