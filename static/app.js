@@ -1,3 +1,9 @@
+/*
+ * Copyright (c) 2026 Leonel Antonio Parra Guzmán. Todos los derechos reservados.
+ * Sistema de Asistencia para Captura SINBA — Lógica de interfaz institucional v1.2.0.
+ * Prohibida su reproducción, redistribución o apropiación no autorizada.
+ */
+
 const state = {
   session: {
     archivo_pdf: "",
@@ -74,6 +80,28 @@ const MES_FOLIO_STORAGE_KEY = "sinba_mes_folio";
 const ANIO_FOLIO_STORAGE_KEY = "sinba_anio_folio";
 const TERMS_STORAGE_KEY = "sinba_terminos_aceptados";
 
+const $ = (id) => document.getElementById(id);
+
+function svgIcon(name, cls = "icon") {
+  return `<svg class="${cls}" aria-hidden="true"><use href="/static/icons.svg#${name}"></use></svg>`;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeStr(str, maxLen = 350) {
+  return String(str ?? "")
+    .replace(/[\x00-\x1F\x7F]/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
 function getCurrentTheme() {
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
 }
@@ -87,12 +115,16 @@ function applyTheme(theme, persist = false) {
     } catch {}
   }
   const btn = $("btn-toggle-theme");
+  const iconUse = $("icon-theme-toggle")?.querySelector("use");
+  const textEl = $("text-theme-toggle");
   if (btn) {
     if (valid === "dark") {
-      btn.textContent = "☀️ Modo claro";
+      if (iconUse) iconUse.setAttribute("href", "/static/icons.svg#icon-sun");
+      if (textEl) textEl.textContent = "Modo claro";
       btn.setAttribute("aria-label", "Cambiar a Modo claro");
     } else {
-      btn.textContent = "🌙 Modo oscuro";
+      if (iconUse) iconUse.setAttribute("href", "/static/icons.svg#icon-moon");
+      if (textEl) textEl.textContent = "Modo oscuro";
       btn.setAttribute("aria-label", "Cambiar a Modo oscuro");
     }
   }
@@ -103,44 +135,23 @@ function initTheme() {
   try {
     saved = localStorage.getItem(THEME_STORAGE_KEY);
   } catch {}
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const initial = saved === "light" || saved === "dark" ? saved : prefersDark ? "dark" : "light";
+  // Modo Claro institucional como tema predeterminado
+  const initial = saved === "dark" ? "dark" : "light";
   applyTheme(initial, false);
-
-  if (window.matchMedia) {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onSystemChange = (e) => {
-      try {
-        const manual = localStorage.getItem(THEME_STORAGE_KEY);
-        if (manual === "light" || manual === "dark") return;
-      } catch {}
-      applyTheme(e.matches ? "dark" : "light", false);
-    };
-    if (mq.addEventListener) mq.addEventListener("change", onSystemChange);
-  }
-}
-
-const $ = (id) => document.getElementById(id);
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function showToast(title, body = "", type = "info", items = [], durationMs = 6500) {
   const container = $("toast-container");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
+  const iconName =
+    type === "ok" ? "icon-check-circle" : type === "warn" || type === "err" ? "icon-alert" : "icon-info";
   const listHtml =
     items && items.length
       ? `<ul class="toast-list">${items.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`
       : "";
   el.innerHTML = `
-    <div class="toast-title">${escapeHtml(title)}</div>
+    <div class="toast-title">${svgIcon(iconName)}<span>${escapeHtml(title)}</span></div>
     ${body ? `<div>${escapeHtml(body)}</div>` : ""}
     ${listHtml}
   `;
@@ -162,7 +173,11 @@ async function apiFetch(url, options = {}) {
     data = { detail: text };
   }
   if (!resp.ok) {
-    throw new Error(data.detail || data.message || `Error HTTP ${resp.status}`);
+    let msg = data.detail || data.message || `Error HTTP ${resp.status}`;
+    if (Array.isArray(msg)) {
+      msg = msg.map((e) => e.msg || JSON.stringify(e)).join("; ");
+    }
+    throw new Error(String(msg));
   }
   return data;
 }
@@ -176,21 +191,22 @@ function getDefaultMesFolio() {
 }
 
 function getDefaultAnioFolio() {
-  return "26";
+  return String(new Date().getFullYear() % 100).padStart(2, "0");
 }
 
 function normalizeMesFolio(val) {
-  const dig = String(val ?? "").replace(/\D/g, "");
-  if (!dig) return "";
-  const num = Number(dig);
+  const raw = String(val ?? "").trim();
+  if (!/^\d{1,2}$/.test(raw)) return "";
+  const num = Number(raw);
   if (num >= 1 && num <= 12) return String(num).padStart(2, "0");
   return "";
 }
 
 function normalizeAnioFolio(val) {
-  const dig = String(val ?? "").replace(/\D/g, "");
-  if (!dig) return "";
-  return dig.length >= 4 ? dig.slice(-2) : dig.slice(-2).padStart(2, "0");
+  const raw = String(val ?? "").trim();
+  if (/^\d{2}$/.test(raw)) return raw;
+  if (/^20\d{2}$/.test(raw)) return raw.slice(-2);
+  return "";
 }
 
 function getSelectedMesFolio() {
@@ -286,7 +302,7 @@ async function refreshStatus() {
     const data = await apiFetch("/api/status");
     if (data.catalogos) state.catalogos = data.catalogos;
 
-    // Edge pill
+    // Estado de Microsoft Edge CDP
     const pillEdge = $("pill-edge");
     const btnLaunch = $("btn-launch-edge");
     if (data.edge.conectado) {
@@ -295,15 +311,15 @@ async function refreshStatus() {
       btnLaunch.classList.add("hidden");
     } else {
       pillEdge.className = "status-pill err";
-      $("pill-edge-text").textContent = "Edge 9222 desconectado";
+      $("pill-edge-text").textContent = "Edge 9222 inactivo";
       btnLaunch.classList.remove("hidden");
     }
 
-    // SINBA tab pill
+    // Estado de pestaña SINBA
     const pillSinba = $("pill-sinba");
     if (data.edge.sinba_abierto) {
       pillSinba.className = "status-pill ok";
-      $("pill-sinba-text").textContent = "SINBA abierto";
+      $("pill-sinba-text").textContent = "SINBA activo";
     } else if (data.edge.conectado) {
       pillSinba.className = "status-pill warn";
       $("pill-sinba-text").textContent = "Sin pestaña SINBA";
@@ -312,43 +328,44 @@ async function refreshStatus() {
       $("pill-sinba-text").textContent = "SINBA en espera";
     }
 
-    // Ollama pill + models (100% opcional para PCs sin Ollama)
+    // Estado de Ollama local (100% opcional para equipos sin IA local)
     const pillOllama = $("pill-ollama");
     const selModel = $("select-ollama-model");
     const prevModel = selModel.value;
-    state.ollamaConnected = Boolean(data.ollama.conectado);
-    if (data.ollama.conectado) {
+    const modelosLocales = Array.isArray(data.ollama?.modelos) ? data.ollama.modelos : [];
+    state.ollamaConnected = Boolean(data.ollama?.conectado && modelosLocales.length > 0);
+    if (state.ollamaConnected) {
       pillOllama.className = "status-pill ok";
-      $("pill-ollama-text").textContent = `Ollama OK (${data.ollama.modelos.length})`;
+      $("pill-ollama-text").textContent = `Ollama local (${modelosLocales.length})`;
       selModel.classList.remove("hidden");
       selModel.innerHTML = "";
-      for (const m of data.ollama.modelos) {
+      for (const m of modelosLocales) {
         const opt = document.createElement("option");
         opt.value = m;
         opt.textContent = m;
         selModel.appendChild(opt);
       }
       state.ollamaModel =
-        prevModel && data.ollama.modelos.includes(prevModel)
+        prevModel && modelosLocales.includes(prevModel)
           ? prevModel
           : data.ollama.modelo_default;
       selModel.value = state.ollamaModel;
-      $("chat-model-label").textContent = `Modelo activo: ${state.ollamaModel}`;
+      $("chat-model-label").textContent = `Modelo local activo: ${state.ollamaModel}`;
     } else {
       pillOllama.className = "status-pill";
-      $("pill-ollama-text").textContent = "Sin Ollama (opcional)";
+      $("pill-ollama-text").textContent = "Sin Ollama local (opcional)";
       selModel.classList.add("hidden");
-      $("chat-model-label").textContent = "Ollama no instalado en este equipo (opcional)";
+      $("chat-model-label").textContent = "Asistente local no disponible en este equipo (opcional)";
       if (!state.autoCollapsedChatOnce) {
         $("workspace").classList.add("chat-collapsed");
         state.autoCollapsedChatOnce = true;
       }
     }
 
-    // Local PDFs selector
+    // Selector de PDFs locales
     const selPdf = $("select-local-pdf");
     const prevPdf = selPdf.value;
-    selPdf.innerHTML = `<option value="">— Seleccionar PDF local —</option>`;
+    selPdf.innerHTML = `<option value="">— Seleccionar documento local —</option>`;
     for (const p of data.pdfs_locales || []) {
       const opt = document.createElement("option");
       opt.value = p.nombre;
@@ -357,7 +374,7 @@ async function refreshStatus() {
     }
     if (prevPdf) selPdf.value = prevPdf;
   } catch (err) {
-    showToast("Error de estado", err.message, "err");
+    showToast("Error al consultar el estado del servicio", err.message, "err");
   }
 }
 
@@ -387,7 +404,7 @@ async function loadSession() {
     }
     renderAll();
   } catch (err) {
-    showToast("Error al cargar sesión", err.message, "err");
+    showToast("Error al cargar la sesión local", err.message, "err");
   }
 }
 
@@ -403,10 +420,10 @@ function renderBatchHeader() {
   const regs = state.session.registros || [];
   const mm = normalizeMesFolio(state.session.mes_folio) || getSelectedMesFolio();
   const aa = normalizeAnioFolio(state.session.anio_folio) || getSelectedAnioFolio();
-  $("batch-filename").textContent = state.session.archivo_pdf || "Sin PDF cargado";
+  $("batch-filename").textContent = state.session.archivo_pdf || "Sin documento cargado";
   $("batch-meta").textContent = state.session.archivo_pdf
-    ? `Prefijo ${mm}${aa}0... · Inicio Estadística: #${state.session.consecutivo_inicial || "—"} · Cargado ${state.session.fecha_carga || ""} · Folio PDF ignorado`
-    : `Prefijo activo ${mm}${aa}0... · Carga un PDF para iniciar`;
+    ? `Prefijo ${mm}${aa}0... · Consecutivo inicial: #${state.session.consecutivo_inicial || "—"} · Cargado ${state.session.fecha_carga || ""} · Folio PDF descartado`
+    : `Prefijo activo ${mm}${aa}0... · Cargue una Hoja Diaria PDF para iniciar`;
 
   $("kpi-total").textContent = regs.length;
   $("kpi-listos").textContent = regs.filter((r) => r.estado === "Listo").length;
@@ -422,8 +439,8 @@ function renderChatContext() {
     $("chat-context-value").textContent = "Ningún expediente seleccionado";
     return;
   }
-  const ceTxt = p.requiere_causa_externa ? " · Causa Ext: X589/9999" : "";
-  $("chat-context-value").textContent = `Pág ${p.pagina} · Folio ${p.folio || "—"} · ${p.paciente || "SIN NOMBRE"} · ${p.cie10 || "SIN CIE"}${ceTxt}`;
+  const ceTxt = p.requiere_causa_externa ? " · Causa Externa: X589/9999" : "";
+  $("chat-context-value").textContent = `Pág. ${p.pagina} · Folio ${p.folio || "—"} · ${p.paciente || "SIN NOMBRE"} · ${p.cie10 || "SIN CIE"}${ceTxt}`;
 }
 
 function renderTable() {
@@ -433,7 +450,7 @@ function renderTable() {
     tbody.innerHTML = `
       <tr>
         <td colspan="8" class="empty-state">
-          Ingresa el <strong>folio consecutivo inicial de Estadística</strong> (ej. 172) y selecciona un PDF de Hoja Diaria para extraer los registros.
+          Capture el <strong>folio consecutivo inicial de Estadística</strong> (ej. 145) y seleccione una Hoja Diaria en formato PDF para generar el lote de expedientes.
         </td>
       </tr>
     `;
@@ -455,7 +472,7 @@ function renderTable() {
   });
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Sin resultados para el filtro actual.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">No se encontraron expedientes que coincidan con el criterio de filtrado.</td></tr>`;
     return;
   }
 
@@ -480,15 +497,16 @@ function renderTable() {
 
       const curpBadge = r.tiene_curp_valida
         ? `<span class="badge badge-curp-ok" title="CURP válida (${escapeHtml(r.curp_paciente)}) · Sexo: ${escapeHtml(r.sexo)} (${escapeHtml(r.sexo_fuente || "CURP")})">Con CURP</span>`
-        : `<span class="badge badge-curp-no" title="Sin CURP válida${r.curp_paciente_raw ? ` (PDF: ${escapeHtml(r.curp_paciente_raw)})` : ""} · Buscará por Nombre + F. Nac.">Sin CURP</span>`;
+        : `<span class="badge badge-curp-no" title="Sin CURP válida${r.curp_paciente_raw ? ` (PDF: ${escapeHtml(r.curp_paciente_raw)})` : ""} · Búsqueda por Nombre y Fecha de nacimiento">Sin CURP</span>`;
 
       const domBadge = r.domicilio_completo
         ? ""
-        : `<span class="badge badge-warn" title="Faltan datos de domicilio en PDF: ${escapeHtml((r.domicilio_faltantes || []).join(", "))}">Dom. incompleto</span>`;
+        : `<span class="badge badge-warn" title="Datos de domicilio incompletos en PDF: ${escapeHtml((r.domicilio_faltantes || []).join(", "))}">Dom. incompleto</span>`;
 
-      const pauseHintHtml = isPausedManual && r.motivo_pausa_paciente
-        ? `<div class="pause-snippet" title="${escapeHtml(r.motivo_pausa_paciente)}">⚠ ${escapeHtml(r.motivo_pausa_paciente)}</div>`
-        : "";
+      const pauseHintHtml =
+        isPausedManual && r.motivo_pausa_paciente
+          ? `<div class="pause-snippet" title="${escapeHtml(r.motivo_pausa_paciente)}">${svgIcon("icon-alert", "icon-sm")}<span>${escapeHtml(r.motivo_pausa_paciente)}</span></div>`
+          : "";
 
       const urgCal = (r.tipo_urgencia || "").startsWith("1");
       const sinCama = (r.tipo_cama || "").startsWith("3");
@@ -503,45 +521,48 @@ function renderTable() {
       if (r.auditoria_ia && r.auditoria_ia.ok) {
         const st = r.auditoria_ia.estado_auditoria;
         const cls = st === "APROBADO" ? "badge-done" : st === "ALERTA" ? "badge-err" : "badge-violet";
-        auditBadge = `<span class="badge ${cls}" title="${escapeHtml(r.auditoria_ia.resumen)}">IA: ${escapeHtml(st)}</span>`;
+        auditBadge = `<span class="badge ${cls}" title="${escapeHtml(r.auditoria_ia.resumen)}">Validación IA: ${escapeHtml(st)}</span>`;
       }
 
       const ceBadge = r.requiere_causa_externa
-        ? `<span class="badge badge-warn" title="CIE-10 inicia con S/T/U/V">C.Ext: ${escapeHtml(r.causa_externa?.codigo_cie || "X589")} / ${escapeHtml(r.causa_externa?.folio_lesion || "9999")}</span>`
+        ? `<span class="badge badge-warn" title="CIE-10 inicia con S, T, U o V">C. Ext.: ${escapeHtml(r.causa_externa?.codigo_cie || "X589")} / ${escapeHtml(r.causa_externa?.folio_lesion || "9999")}</span>`
         : "";
-      const hvBadge = `<span class="badge badge-neutral" title="Llenado hoja violencia/lesión en PDF">Lesión PDF: ${escapeHtml(r.hoja_violencia_lesion || "NO")}</span>`;
+      const hvBadge = `<span class="badge badge-neutral" title="Llenado de hoja violencia/lesión en PDF">Lesión PDF: ${escapeHtml(r.hoja_violencia_lesion || "NO")}</span>`;
 
       const resumeBtnHtml = isPausedManual
-        ? `<button type="button" class="btn btn-xs btn-amber" data-act="resume" data-id="${r.id}" ${isFilling ? "disabled" : ""} title="Continuar llenando Urgencia tras resolver Paciente en Edge">
-             ${isFilling ? "Reanudando..." : "↻ Reanudar Urgencia"}
+        ? `<button type="button" class="btn btn-xs btn-amber" data-act="resume" data-id="${escapeHtml(r.id)}" ${isFilling ? "disabled" : ""} title="Continuar la captura de Urgencia tras completar al Paciente en SINBA">
+             ${svgIcon("icon-refresh")}
+             <span>${isFilling ? "Reanudando..." : "Reanudar captura"}</span>
            </button>`
         : "";
 
       return `
-        <tr data-id="${r.id}" class="${isSelected ? "selected-row" : ""} ${isFilled ? "row-filled" : ""} ${isPausedManual ? "row-manual" : ""}">
-          <td class="mono">${r.pagina}</td>
+        <tr data-id="${escapeHtml(r.id)}" class="${isSelected ? "selected-row" : ""} ${isFilled ? "row-filled" : ""} ${isPausedManual ? "row-manual" : ""}">
+          <td class="mono">${escapeHtml(r.pagina)}</td>
           <td>
             <div class="folio-cell">
               <div class="consec-edit-row">
                 <input
                   type="number"
                   class="consec-inline-input"
-                  data-consec-id="${r.id}"
-                  value="${r.consecutivo || ""}"
+                  data-consec-id="${escapeHtml(r.id)}"
+                  value="${escapeHtml(r.consecutivo || "")}"
                   min="1"
                   max="9999"
-                  title="Editar consecutivo de Estadística"
+                  aria-label="Consecutivo de Estadística página ${escapeHtml(r.pagina)}"
+                  title="Modificar consecutivo de Estadística"
                 />
                 <button
                   type="button"
                   class="btn-cascade"
                   data-cascade-idx="${globalIdx}"
-                  data-cascade-id="${r.id}"
-                  title="Continuar secuencia (+1) hacia abajo desde este consecutivo"
-                >↓</button>
+                  data-cascade-id="${escapeHtml(r.id)}"
+                  aria-label="Continuar secuencia hacia abajo"
+                  title="Aplicar secuencia consecutiva (+1) desde este expediente hacia abajo"
+                >${svgIcon("icon-arrow-down", "icon-sm")}</button>
               </div>
-              <span class="folio-pill ${isDup ? "dup" : ""}" title="${isDup ? "FOLIO DUPLICADO" : "Folio Estadística 8 dígitos"}">
-                ${escapeHtml(r.folio || "SIN FOLIO")}${isDup ? " ⚠" : ""}
+              <span class="folio-pill ${isDup ? "dup" : ""}" title="${isDup ? "Folio duplicado en el lote" : "Folio de Estadística (8 dígitos)"}">
+                ${escapeHtml(r.folio || "SIN FOLIO")}${isDup ? svgIcon("icon-alert", "icon-sm") : ""}
               </span>
             </div>
           </td>
@@ -553,15 +574,15 @@ function renderTable() {
               ${domBadge}
             </div>
             <div class="doctor-line">
-              <span>Dr: ${escapeHtml(r.medico || "SIN MÉDICO")}</span>
-              ${r.curp_medico ? `<span class="curp-tag" title="CURP del médico (prioridad en SINBA)">${escapeHtml(r.curp_medico)}</span>` : `<span class="badge badge-warn">Sin CURP méd.</span>`}
+              <span>Médico: ${escapeHtml(r.medico || "NO REGISTRADO")}</span>
+              ${r.curp_medico ? `<span class="curp-tag" title="CURP del médico responsable">${escapeHtml(r.curp_medico)}</span>` : `<span class="badge badge-warn">Sin CURP médico</span>`}
             </div>
             ${pauseHintHtml}
           </td>
           <td>
             <div class="time-stack">
-              <div><span class="time-lbl">Ing:</span>${escapeHtml(r.fecha_ingreso)} ${escapeHtml(r.hora_ingreso)}</div>
-              <div><span class="time-lbl">Alt:</span>${escapeHtml(r.fecha_alta)} ${escapeHtml(r.hora_alta)} ${r.alta_calculada_auto ? `<span class="badge badge-cyan">+30m</span>` : ""}</div>
+              <div><span class="time-lbl">Ing.:</span>${escapeHtml(r.fecha_ingreso)} ${escapeHtml(r.hora_ingreso)}</div>
+              <div><span class="time-lbl">Alt.:</span>${escapeHtml(r.fecha_alta)} ${escapeHtml(r.hora_alta)} ${r.alta_calculada_auto ? `<span class="badge badge-navy">+30m</span>` : ""}</div>
             </div>
           </td>
           <td>
@@ -587,19 +608,24 @@ function renderTable() {
             <div class="status-stack">
               <span class="badge ${estadoClass}">${escapeHtml(r.estado)}</span>
               ${errCount ? `<span class="badge badge-err">${errCount} error${errCount > 1 ? "es" : ""}</span>` : ""}
-              ${warnCount ? `<span class="badge badge-warn">${warnCount} aviso${warnCount > 1 ? "s" : ""}</span>` : ""}
+              ${warnCount ? `<span class="badge badge-warn">${warnCount} observación${warnCount > 1 ? "es" : ""}</span>` : ""}
               ${auditBadge}
             </div>
           </td>
           <td>
             <div class="actions-cell">
-              <button type="button" class="btn btn-xs btn-secondary" data-act="edit" data-id="${r.id}">Editar</button>
-              <button type="button" class="btn btn-xs btn-accent" data-act="audit" data-id="${r.id}" ${isAuditing ? "disabled" : ""}>
-                ${isAuditing ? "..." : "✦ IA"}
+              <button type="button" class="btn btn-xs btn-secondary" data-act="edit" data-id="${escapeHtml(r.id)}" title="Editar campos del expediente">
+                ${svgIcon("icon-edit")}
+                <span>Editar</span>
+              </button>
+              <button type="button" class="btn btn-xs btn-accent" data-act="audit" data-id="${escapeHtml(r.id)}" ${isAuditing ? "disabled" : ""} title="Validar expediente con asistente local">
+                ${svgIcon("icon-check-circle")}
+                <span>${isAuditing ? "Validando..." : "Validar"}</span>
               </button>
               ${resumeBtnHtml}
-              <button type="button" class="btn btn-xs btn-emerald" data-act="fill" data-id="${r.id}" ${isFilling ? "disabled" : ""}>
-                ${isFilling ? "Llenando..." : "▶ Llenar en Edge"}
+              <button type="button" class="btn btn-xs btn-emerald" data-act="fill" data-id="${escapeHtml(r.id)}" ${isFilling ? "disabled" : ""} title="Iniciar captura asistida en SINBA (detenido antes de guardar)">
+                ${svgIcon("icon-play")}
+                <span>${isFilling ? "Capturando..." : "Iniciar captura en SINBA"}</span>
               </button>
             </div>
           </td>
@@ -619,7 +645,7 @@ function renderAll() {
   }
 }
 
-/* PDF PARSING */
+/* PROCESAMIENTO DE HOJA DIARIA PDF */
 async function handleProcessPdf() {
   const errBox = $("loader-error");
   errBox.classList.add("hidden");
@@ -627,18 +653,19 @@ async function handleProcessPdf() {
   const mesVal = normalizeMesFolio($("select-mes-folio").value);
   const anioVal = normalizeAnioFolio($("input-anio-folio").value);
   if (!mesVal || !anioVal) {
-    errBox.textContent = "Selecciona un Mes (01 a 12) y un Año de 2 dígitos válido (ej. 26 o 25) para construir el folio.";
+    errBox.textContent = "Seleccione un Mes (01 a 12) y un Año de 2 dígitos válido (ej. 26 o 25) para construir el folio.";
     errBox.classList.remove("hidden");
     return;
   }
   applyFolioPeriodUI(mesVal, anioVal, true);
 
   const folioVal = $("input-folio-inicial").value.trim();
+  const folioNum = Number(folioVal);
   const folioBox = document.querySelector(".folio-required-box");
-  if (!folioVal || Number(folioVal) <= 0) {
+  if (!/^\d{1,4}$/.test(folioVal) || folioNum < 1 || folioNum > 9999) {
     folioBox.classList.add("shake");
     errBox.textContent =
-      "Debes capturar obligatoriamente el folio consecutivo inicial de Estadística (por ejemplo: 145) antes de generar los folios.";
+      "Capture obligatoriamente un folio consecutivo inicial válido entre 1 y 9999 antes de procesar el documento PDF.";
     errBox.classList.remove("hidden");
     $("input-folio-inicial").focus();
     setTimeout(() => folioBox.classList.remove("shake"), 1200);
@@ -647,7 +674,7 @@ async function handleProcessPdf() {
 
   const localPdf = $("select-local-pdf").value;
   if (!state.selectedFile && !localPdf) {
-    errBox.textContent = "Selecciona o arrastra un archivo PDF de Hoja Diaria (o elige uno local).";
+    errBox.textContent = "Seleccione o arrastre un documento PDF de Hoja Diaria (o elija uno de la carpeta local).";
     errBox.classList.remove("hidden");
     return;
   }
@@ -664,7 +691,7 @@ async function handleProcessPdf() {
 
   const btn = $("btn-process-pdf");
   btn.disabled = true;
-  btn.textContent = "Procesando PDF...";
+  btn.innerHTML = `${svgIcon("icon-file-pdf")}<span>Procesando documento...</span>`;
   try {
     const ses = await apiFetch("/api/upload", { method: "POST", body: formData });
     state.session = ses;
@@ -672,8 +699,8 @@ async function handleProcessPdf() {
     applyFolioPeriodUI(ses.mes_folio || mesVal, ses.anio_folio || anioVal, true);
     renderAll();
     showToast(
-      `PDF cargado: ${ses.archivo_pdf}`,
-      `${ses.total_paginas} página(s) extraídas con prefijo ${ses.mes_folio}${ses.anio_folio}0... desde consecutivo #${ses.consecutivo_inicial}. Folio impreso del PDF ignorado.`,
+      `Documento cargado: ${ses.archivo_pdf}`,
+      `${ses.total_paginas} página(s) procesadas con prefijo ${ses.mes_folio}${ses.anio_folio}0... desde consecutivo #${ses.consecutivo_inicial}. El folio impreso en el PDF fue descartado.`,
       "ok"
     );
   } catch (err) {
@@ -681,13 +708,13 @@ async function handleProcessPdf() {
     errBox.classList.remove("hidden");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Procesar PDF y Generar Folios";
+    btn.innerHTML = `${svgIcon("icon-file-pdf")}<span>Procesar PDF y generar folios</span>`;
   }
 }
 
-/* INLINE UPDATE & CASCADE */
+/* ACTUALIZACIÓN Y RENUMERACIÓN EN LOTE */
 async function updatePatientFields(patientId, patch, silent = false) {
-  const data = await apiFetch(`/api/patients/${patientId}`, {
+  const data = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -695,7 +722,7 @@ async function updatePatientFields(patientId, patch, silent = false) {
   state.session.registros = data.registros;
   renderAll();
   if (!silent) {
-    showToast("Expediente actualizado", `Folio ${data.patient.folio || "—"} guardado.`, "ok", [], 3200);
+    showToast("Expediente actualizado", `Folio ${data.patient.folio || "—"} guardado localmente.`, "ok", [], 3200);
   }
   return data.patient;
 }
@@ -721,7 +748,7 @@ async function resequenceFrom(folioInicial, desdeIndice = 0, mesFolio = null, an
   renderAll();
   const detalle = payload.folio_inicial
     ? `Prefijo ${mm}${aa}0... y secuencia desde #${payload.folio_inicial} (página ${desdeIndice + 1} en adelante).`
-    : `Prefijo actualizado a ${mm}${aa}0... en los expedientes pendientes de llenado.`;
+    : `Prefijo actualizado a ${mm}${aa}0... en los expedientes pendientes de captura.`;
   showToast("Folios recalculados", detalle, "ok", [], 3500);
 }
 
@@ -730,7 +757,7 @@ async function syncFolioPeriodToSession(includeFolioInicial = false, silent = fa
   const aa = normalizeAnioFolio($("input-anio-folio")?.value);
   if (!mm || !aa) {
     if (!silent) {
-      showToast("Mes o Año inválido", "Verifica que Mes sea 01-12 y Año tenga 2 dígitos (ej. 26 o 25).", "warn");
+      showToast("Periodo de folio inválido", "Verifique que Mes esté entre 01 y 12 y Año tenga 2 dígitos (ej. 26 o 25).", "warn");
     }
     return;
   }
@@ -742,7 +769,7 @@ async function syncFolioPeriodToSession(includeFolioInicial = false, silent = fa
     mes_folio: mm,
     anio_folio: aa,
   };
-  if (includeFolioInicial && folioVal > 0) {
+  if (includeFolioInicial && folioVal > 0 && folioVal <= 9999) {
     payload.folio_inicial = folioVal;
   }
 
@@ -758,8 +785,8 @@ async function syncFolioPeriodToSession(includeFolioInicial = false, silent = fa
     showToast(
       `Folios recalculados (${mm}${aa}0...)`,
       includeFolioInicial && folioVal > 0
-        ? `${noLlenados} expediente(s) actualizado(s) desde consecutivo #${folioVal}.`
-        : `${noLlenados} expediente(s) pendiente(s) actualizado(s) al prefijo ${mm}${aa}0...`,
+        ? `${noLlenados} expediente(s) actualizados desde el consecutivo #${folioVal}.`
+        : `${noLlenados} expediente(s) pendientes actualizados al prefijo ${mm}${aa}0...`,
       "ok",
       [],
       3600
@@ -767,7 +794,7 @@ async function syncFolioPeriodToSession(includeFolioInicial = false, silent = fa
   }
 }
 
-/* OLLAMA AUDIT */
+/* VALIDACIÓN LOCAL CON OLLAMA */
 async function auditSinglePatient(patientId) {
   state.busyAuditId = patientId;
   renderTable();
@@ -775,7 +802,7 @@ async function auditSinglePatient(patientId) {
   if (btnEd) btnEd.disabled = true;
 
   try {
-    const data = await apiFetch(`/api/patients/${patientId}/audit`, {
+    const data = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/audit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: state.ollamaModel }),
@@ -787,16 +814,16 @@ async function auditSinglePatient(patientId) {
     const aud = data.auditoria;
     if (aud.ok) {
       showToast(
-        `Auditoría IA (${aud.estado_auditoria}) · ${data.patient.folio}`,
+        `Validación de expediente (${aud.estado_auditoria}) · ${data.patient.folio}`,
         aud.resumen,
         aud.estado_auditoria === "APROBADO" ? "ok" : "warn",
         aud.alertas || []
       );
     } else {
-      showToast("Error en auditoría Ollama", aud.resumen || aud.error, "err");
+      showToast("Validación local no disponible", aud.resumen || aud.error, "err");
     }
   } catch (err) {
-    showToast("Error en auditoría Ollama", err.message, "err");
+    showToast("Error en validación local", err.message, "err");
   } finally {
     state.busyAuditId = null;
     if (btnEd) btnEd.disabled = false;
@@ -808,7 +835,7 @@ async function auditAllPatients() {
   if (!state.session.registros.length) return;
   const btn = $("btn-audit-all");
   btn.disabled = true;
-  btn.textContent = "Auditando lote...";
+  btn.innerHTML = `${svgIcon("icon-clipboard-check")}<span>Validando lote...</span>`;
   try {
     const data = await apiFetch("/api/session/audit-all", {
       method: "POST",
@@ -818,19 +845,19 @@ async function auditAllPatients() {
     state.session.registros = data.registros;
     renderAll();
     showToast(
-      "Auditoría de lote completada",
-      `${data.auditados} de ${data.total} expedientes auditados con ${state.ollamaModel}.`,
+      "Validación de lote concluida",
+      `${data.auditados} de ${data.total} expedientes validados con ${state.ollamaModel}.`,
       data.errores ? "warn" : "ok"
     );
   } catch (err) {
-    showToast("No se pudo auditar el lote", err.message, "err");
+    showToast("No se pudo validar el lote", err.message, "err");
   } finally {
     btn.disabled = false;
-    btn.textContent = "✦ Auditar lote IA";
+    btn.innerHTML = `${svgIcon("icon-clipboard-check")}<span>Validar lote</span>`;
   }
 }
 
-/* FILL IN EDGE (WITH BETA PATIENT & RESUME SUPPORT) */
+/* CAPTURA ASISTIDA EN SINBA (MICROSOFT EDGE CDP) */
 async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
   state.busyFillId = patientId;
   renderTable();
@@ -838,15 +865,15 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
   const btnEdResume = $("btn-editor-resume");
   if (btnEdFill) {
     btnEdFill.disabled = true;
-    btnEdFill.textContent = reanudarDesdePaciente ? "Reanudando..." : "Llenando en Edge...";
+    btnEdFill.innerHTML = `${svgIcon("icon-play")}<span>${reanudarDesdePaciente ? "Reanudando..." : "Capturando en SINBA..."}</span>`;
   }
   if (btnEdResume) btnEdResume.disabled = true;
 
   const forzarProfesional = $("chk-force-prof").checked;
   const incluirPaciente = $("chk-include-patient").checked;
   const endpoint = reanudarDesdePaciente
-    ? `/api/patients/${patientId}/resume`
-    : `/api/patients/${patientId}/fill`;
+    ? `/api/patients/${encodeURIComponent(patientId)}/resume`
+    : `/api/patients/${encodeURIComponent(patientId)}/fill`;
 
   try {
     const data = await apiFetch(endpoint, {
@@ -865,7 +892,7 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
     const r = data.resultado;
     if (data.pausado_en_paciente) {
       showToast(
-        `⚠ Detenido en Paciente · Requiere revisión manual`,
+        "Captura detenida en Paciente · Requiere revisión manual",
         r.motivo_pausa || r.mensaje,
         "warn",
         r.campos_faltantes || [],
@@ -873,7 +900,7 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
       );
     } else {
       showToast(
-        `✓ Folio ${r.folio_aplicado} llenado en Edge (SIN GUARDAR)`,
+        `Folio ${r.folio_aplicado} capturado en SINBA (sin guardar)`,
         `Paciente: ${r.paciente_cabecera || r.paciente_detalle || "Omitido"} · Profesional: ${r.profesional_cabecera || r.profesional_detalle} · Detenido antes de #bt_guardar.`,
         r.revision_manual && r.revision_manual.length ? "warn" : "ok",
         r.revision_manual || [],
@@ -881,28 +908,27 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
       );
     }
   } catch (err) {
-    showToast("Error al llenar en Edge", err.message, "err", [], 9000);
+    showToast("Error durante la captura en SINBA", err.message, "err", [], 9000);
   } finally {
     state.busyFillId = null;
     if (btnEdFill) {
       btnEdFill.disabled = false;
-      btnEdFill.textContent = "▶ Llenar en Edge (sin guardar)";
+      btnEdFill.innerHTML = `${svgIcon("icon-play")}<span>Iniciar captura en SINBA</span>`;
     }
     if (btnEdResume) btnEdResume.disabled = false;
     renderTable();
   }
 }
 
-/* EDITOR DRAWER */
+/* PANEL DESLIZABLE DE EDICIÓN */
 function populateEditor(p) {
-  $("editor-title").textContent = `Página ${p.pagina} · Folio ${p.folio || "—"}`;
+  $("editor-title").textContent = `Expediente página ${p.pagina} · Folio ${p.folio || "—"}`;
   $("editor-subtitle").textContent = `${p.paciente || "SIN NOMBRE"} · ${p.archivo_pdf || ""}`;
 
   $("ed-consecutivo").value = p.consecutivo || "";
   $("ed-folio").value = p.folio || "";
   $("ed-estado").value = p.estado || "Pendiente";
 
-  // Datos demográficos y domicilio del paciente (Beta)
   $("ed-paciente").value = p.paciente || "";
   $("ed-curp-paciente").value = p.curp_paciente || "";
   const curpBadge = $("ed-curp-badge");
@@ -969,31 +995,31 @@ function populateEditor(p) {
   const ceBox = $("ed-ce-rule-box");
   if (p.requiere_causa_externa) {
     ceBox.classList.add("active");
-    $("ed-ce-status").textContent = `Causa Externa ACTIVA (CIE-10 '${p.cie10}' inicia con S, T, U o V)`;
+    $("ed-ce-status").textContent = `Causa Externa ACTIVA (CIE-10 '${p.cie10}' corresponde a S, T, U o V)`;
     $("ed-ce-codigo").value = p.causa_externa?.codigo_cie || "X589";
     $("ed-ce-desc").value = p.causa_externa?.descripcion || "SE DESCONOCE";
     $("ed-ce-folio").value = p.causa_externa?.folio_lesion || "9999";
   } else {
     ceBox.classList.remove("active");
-    $("ed-ce-status").textContent = "Causa Externa NO aplica (CIE-10 no inicia con S, T, U o V — dejar vacía)";
+    $("ed-ce-status").textContent = "Causa Externa NO aplicable (CIE-10 fuera de S, T, U, V — permanecerá vacía)";
     $("ed-ce-codigo").value = "";
     $("ed-ce-desc").value = "";
     $("ed-ce-folio").value = "";
   }
 
   $("ed-patient-ref").innerHTML = `
-    <strong>Estrategia Paciente (Beta):</strong> ${escapeHtml(p.estrategia_paciente || "—")} ·
-    Domicilio: <strong>${p.domicilio_completo ? "Completo" : `Incompleto (faltan: ${escapeHtml((p.domicilio_faltantes || []).join(", "))})`}</strong>
+    <strong>Estrategia de identificación de Paciente:</strong> ${escapeHtml(p.estrategia_paciente || "—")} ·
+    Domicilio: <strong>${p.domicilio_completo ? "Completo" : `Incompleto (faltantes: ${escapeHtml((p.domicilio_faltantes || []).join(", "))})`}</strong>
   `;
 
-  // Pause banner & Resume button in editor
+  // Banner de pausa manual
   const pauseBox = $("editor-pause-box");
   const btnEdResume = $("btn-editor-resume");
   if (p.pausado_en_paciente || p.estado === "Requiere revisión manual") {
     pauseBox.classList.remove("hidden");
     pauseBox.innerHTML = `
-      <div class="pause-box-title">⚠ Requiere atención en Paciente (Proceso detenido en Edge)</div>
-      <div>${escapeHtml(p.motivo_pausa_paciente || "Completa o selecciona al paciente en Edge y presiona 'Reanudar Urgencia'.")}</div>
+      <div class="pause-box-title">${svgIcon("icon-alert")}<span>Requiere verificación en módulo de Paciente (proceso detenido en SINBA)</span></div>
+      <div>${escapeHtml(p.motivo_pausa_paciente || "Complete o seleccione al paciente en Microsoft Edge y accione 'Reanudar captura'.")}</div>
       ${
         p.campos_faltantes_paciente?.length
           ? `<div style="margin-top:5px;"><strong>Campos faltantes:</strong> ${escapeHtml(p.campos_faltantes_paciente.join(", "))}</div>`
@@ -1006,20 +1032,20 @@ function populateEditor(p) {
     btnEdResume.classList.add("hidden");
   }
 
-  // Alerts
+  // Alertas de validación
   const alertsBox = $("editor-alerts-box");
   alertsBox.innerHTML = (p.alertas || [])
     .map((a) => `<div class="alert-item alert-${escapeHtml(a.nivel)}">${escapeHtml(a.mensaje)}</div>`)
     .join("");
 
-  // Ollama audit box
+  // Resultado de validación local Ollama
   const auditBox = $("editor-audit-box");
   if (p.auditoria_ia && p.auditoria_ia.ok) {
     const aud = p.auditoria_ia;
     const sugEntries = Object.entries(aud.sugerencias || {});
     auditBox.classList.remove("hidden");
     auditBox.innerHTML = `
-      <div><strong>✦ Auditoría Ollama (${escapeHtml(aud.modelo)}) · ${escapeHtml(aud.estado_auditoria)}</strong></div>
+      <div class="toast-title">${svgIcon("icon-check-circle")}<span>Validación local (${escapeHtml(aud.modelo)}) · ${escapeHtml(aud.estado_auditoria)}</span></div>
       <div style="margin-top:4px;">${escapeHtml(aud.resumen)}</div>
       ${
         aud.alertas?.length
@@ -1030,7 +1056,7 @@ function populateEditor(p) {
         sugEntries.length
           ? `<div style="margin-top:8px;">
                <button type="button" class="btn btn-xs btn-emerald" id="btn-apply-audit-sug">
-                 Aplicar sugerencias de auditoría (${sugEntries.length})
+                 Aplicar sugerencias de validación (${sugEntries.length})
                </button>
              </div>`
           : ""
@@ -1046,20 +1072,20 @@ function populateEditor(p) {
     auditBox.classList.add("hidden");
   }
 
-  // Last fill box
+  // Historial de último llenado en SINBA
   const fillBox = $("editor-fill-box");
   if (p.ultimo_llenado && p.ultimo_llenado.ok) {
     const fl = p.ultimo_llenado;
     fillBox.classList.remove("hidden");
     fillBox.innerHTML = `
-      <div><strong>✓ Último llenado en Edge (${escapeHtml(fl.timestamp)})</strong> — Folio <span class="mono">${escapeHtml(fl.folio_aplicado)}</span></div>
+      <div class="toast-title">${svgIcon("icon-check-circle")}<span>Última captura en SINBA (${escapeHtml(fl.timestamp)}) — Folio <span class="mono">${escapeHtml(fl.folio_aplicado)}</span></span></div>
       <div style="margin-top:3px;">Profesional: ${escapeHtml(fl.profesional_cabecera || fl.profesional_detalle)}</div>
       ${
         fl.revision_manual?.length
-          ? `<div style="margin-top:4px;"><strong>Revisión manual antes de guardar:</strong>
+          ? `<div style="margin-top:4px;"><strong>Verificación manual previa al guardado:</strong>
                <ul class="toast-list">${fl.revision_manual.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>
              </div>`
-          : `<div style="margin-top:3px;">Sin pendientes adicionales. Detenido antes de #bt_guardar.</div>`
+          : `<div style="margin-top:3px;">Sin observaciones pendientes. Detenido antes de #bt_guardar.</div>`
       }
     `;
   } else {
@@ -1084,61 +1110,61 @@ function closeEditor() {
 }
 
 function collectEditorPayload() {
-  const cie = $("ed-cie10").value.trim().toUpperCase();
+  const cie = sanitizeStr($("ed-cie10").value, 16).toUpperCase();
   const esStuv = /^[STUV]/.test(cie);
   return {
     consecutivo: Number($("ed-consecutivo").value || 0),
-    estado: $("ed-estado").value,
-    paciente: $("ed-paciente").value.trim().toUpperCase(),
-    curp_paciente: $("ed-curp-paciente").value.trim().toUpperCase(),
-    fecha_nacimiento: $("ed-fecha-nac").value.trim(),
-    sexo: $("ed-sexo").value,
-    edad: $("ed-edad").value.trim(),
-    entidad_nacimiento: $("ed-entidad-nac").value.trim().toUpperCase(),
-    derechohabiencia: $("ed-derechohabiencia").value,
-    lgbt: $("ed-lgbt").value,
+    estado: sanitizeStr($("ed-estado").value, 40),
+    paciente: sanitizeStr($("ed-paciente").value, 200).toUpperCase(),
+    curp_paciente: sanitizeStr($("ed-curp-paciente").value, 24).toUpperCase(),
+    fecha_nacimiento: sanitizeStr($("ed-fecha-nac").value, 20),
+    sexo: sanitizeStr($("ed-sexo").value, 50),
+    edad: sanitizeStr($("ed-edad").value, 30),
+    entidad_nacimiento: sanitizeStr($("ed-entidad-nac").value, 100).toUpperCase(),
+    derechohabiencia: sanitizeStr($("ed-derechohabiencia").value, 80),
+    lgbt: sanitizeStr($("ed-lgbt").value, 50),
     domicilio: {
-      entidad: $("ed-dom-entidad").value.trim().toUpperCase(),
-      municipio: $("ed-dom-municipio").value.trim().toUpperCase(),
-      localidad: $("ed-dom-localidad").value.trim().toUpperCase(),
-      codigo_postal: $("ed-dom-cp").value.trim(),
-      nombre_vialidad: $("ed-dom-vialidad").value.trim().toUpperCase(),
-      numero_exterior: $("ed-dom-numext").value.trim().toUpperCase(),
-      nombre_asentamiento: $("ed-dom-asentamiento").value.trim().toUpperCase(),
-      telefono: $("ed-dom-telefono").value.trim(),
+      entidad: sanitizeStr($("ed-dom-entidad").value, 150).toUpperCase(),
+      municipio: sanitizeStr($("ed-dom-municipio").value, 150).toUpperCase(),
+      localidad: sanitizeStr($("ed-dom-localidad").value, 150).toUpperCase(),
+      codigo_postal: sanitizeStr($("ed-dom-cp").value, 10),
+      nombre_vialidad: sanitizeStr($("ed-dom-vialidad").value, 200).toUpperCase(),
+      numero_exterior: sanitizeStr($("ed-dom-numext").value, 40).toUpperCase(),
+      nombre_asentamiento: sanitizeStr($("ed-dom-asentamiento").value, 200).toUpperCase(),
+      telefono: sanitizeStr($("ed-dom-telefono").value, 30),
     },
-    medico: $("ed-medico").value.trim().toUpperCase(),
-    curp_medico: $("ed-curp-medico").value.trim().toUpperCase(),
-    fecha_ingreso: $("ed-fecha-ingreso").value.trim(),
-    hora_ingreso: $("ed-hora-ingreso").value.trim(),
-    fecha_alta: $("ed-fecha-alta").value.trim(),
-    hora_alta: $("ed-hora-alta").value.trim(),
-    tipo_urgencia: $("ed-tipo-urgencia").value,
-    motivo_atencion: $("ed-motivo-atencion").value,
-    tipo_cama: $("ed-tipo-cama").value,
-    alta_por: $("ed-alta-por").value,
-    mujer_edad_fertil: $("ed-mujer-edad-fertil").value,
-    semanas_gestacion: $("ed-semanas-gestacion").value.trim(),
-    atencion_prehospitalaria: $("ed-atencion-prehosp").value,
-    traslado_transitorio: $("ed-traslado").value,
-    indigena: $("ed-indigena").value,
-    afromexicano: $("ed-afromexicano").value,
+    medico: sanitizeStr($("ed-medico").value, 200).toUpperCase(),
+    curp_medico: sanitizeStr($("ed-curp-medico").value, 24).toUpperCase(),
+    fecha_ingreso: sanitizeStr($("ed-fecha-ingreso").value, 20),
+    hora_ingreso: sanitizeStr($("ed-hora-ingreso").value, 12),
+    fecha_alta: sanitizeStr($("ed-fecha-alta").value, 20),
+    hora_alta: sanitizeStr($("ed-hora-alta").value, 12),
+    tipo_urgencia: sanitizeStr($("ed-tipo-urgencia").value, 100),
+    motivo_atencion: sanitizeStr($("ed-motivo-atencion").value, 120),
+    tipo_cama: sanitizeStr($("ed-tipo-cama").value, 100),
+    alta_por: sanitizeStr($("ed-alta-por").value, 100),
+    mujer_edad_fertil: sanitizeStr($("ed-mujer-edad-fertil").value, 120),
+    semanas_gestacion: sanitizeStr($("ed-semanas-gestacion").value, 4),
+    atencion_prehospitalaria: sanitizeStr($("ed-atencion-prehosp").value, 50),
+    traslado_transitorio: sanitizeStr($("ed-traslado").value, 50),
+    indigena: sanitizeStr($("ed-indigena").value, 50),
+    afromexicano: sanitizeStr($("ed-afromexicano").value, 50),
     cie10: cie,
-    descripcion_cie: $("ed-descripcion-cie").value.trim().toUpperCase(),
-    hoja_violencia_lesion: $("ed-hoja-violencia").value,
-    causa_externa_pdf: $("ed-causa-pdf").value.trim().toUpperCase(),
+    descripcion_cie: sanitizeStr($("ed-descripcion-cie").value, 350).toUpperCase(),
+    hoja_violencia_lesion: sanitizeStr($("ed-hoja-violencia").value, 10).toUpperCase(),
+    causa_externa_pdf: sanitizeStr($("ed-causa-pdf").value, 300).toUpperCase(),
     causa_externa: esStuv
       ? {
           aplica: true,
-          codigo_cie: $("ed-ce-codigo").value.trim().toUpperCase() || "X589",
-          descripcion: $("ed-ce-desc").value.trim().toUpperCase() || "SE DESCONOCE",
-          folio_lesion: $("ed-ce-folio").value.trim().toUpperCase() || "9999",
+          codigo_cie: sanitizeStr($("ed-ce-codigo").value, 16).toUpperCase() || "X589",
+          descripcion: sanitizeStr($("ed-ce-desc").value, 200).toUpperCase() || "SE DESCONOCE",
+          folio_lesion: sanitizeStr($("ed-ce-folio").value, 40).toUpperCase() || "9999",
         }
       : { aplica: false, codigo_cie: "", descripcion: "", folio_lesion: "" },
   };
 }
 
-/* CHAT WITH OLLAMA */
+/* ASISTENTE ESTADÍSTICO LOCAL (OLLAMA) */
 function appendChatMessage(role, content, cambiosSugeridos = null, targetPatientId = null) {
   const wrap = $("chat-messages");
   const div = document.createElement("div");
@@ -1166,7 +1192,7 @@ function appendChatMessage(role, content, cambiosSugeridos = null, targetPatient
           btn.disabled = true;
           try {
             await updatePatientFields(targetPatientId, cambiosSugeridos);
-            btn.textContent = "✓ Ajustes aplicados";
+            btn.innerHTML = `${svgIcon("icon-check-circle")}<span>Ajustes aplicados</span>`;
           } catch (err) {
             btn.disabled = false;
             showToast("Error al aplicar ajustes", err.message, "err");
@@ -1177,7 +1203,7 @@ function appendChatMessage(role, content, cambiosSugeridos = null, targetPatient
   }
 
   div.innerHTML = `
-    <div class="msg-role">${role === "user" ? "Tú" : `Ollama · ${escapeHtml(state.ollamaModel)}`}</div>
+    <div class="msg-role">${role === "user" ? "Operador" : `Asistente Local · ${escapeHtml(state.ollamaModel)}`}</div>
     <div class="msg-body">${escapeHtml(content)}</div>
     ${patchHtml}
   `;
@@ -1187,7 +1213,7 @@ function appendChatMessage(role, content, cambiosSugeridos = null, targetPatient
 }
 
 async function sendChatPrompt(text) {
-  const limpio = (text || "").trim();
+  const limpio = sanitizeStr(text, 4000);
   if (!limpio) return;
 
   const targetId = state.selectedPatientId;
@@ -1197,7 +1223,7 @@ async function sendChatPrompt(text) {
 
   const btn = $("btn-send-chat");
   btn.disabled = true;
-  const thinkingEl = appendChatMessage("assistant", "Consultando a Ollama...");
+  const thinkingEl = appendChatMessage("assistant", "Procesando consulta en servicio local...");
 
   try {
     const data = await apiFetch("/api/ollama/chat", {
@@ -1210,7 +1236,7 @@ async function sendChatPrompt(text) {
       }),
     });
     thinkingEl.remove();
-    const reply = data.respuesta || "Sin respuesta.";
+    const reply = data.respuesta || "Sin respuesta del servicio local.";
     state.chatMessages.push({ role: "assistant", content: reply });
     appendChatMessage("assistant", reply, data.cambios_sugeridos, targetId);
   } catch (err) {
@@ -1221,7 +1247,7 @@ async function sendChatPrompt(text) {
   }
 }
 
-/* TÉRMINOS DE USO Y SEGURIDAD */
+/* TÉRMINOS DE USO, SEGURIDAD Y AUTORÍA */
 function isTermsAccepted() {
   try {
     return localStorage.getItem(TERMS_STORAGE_KEY) === "true";
@@ -1278,7 +1304,7 @@ function checkFirstUseTerms() {
   }
 }
 
-/* SALIDA DE SESIÓN */
+/* FINALIZACIÓN SEGURA DE SESIÓN */
 function openExitModal() {
   $("exit-backdrop").classList.remove("hidden");
 }
@@ -1295,8 +1321,9 @@ async function confirmShutdownSession() {
 
   closeExitModal();
   const overlay = $("restart-overlay");
-  $("restart-title").textContent = "Cerrando Captura SINBA...";
-  $("restart-msg").textContent = "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servidor local...";
+  $("restart-title").textContent = "Finalizando sesión...";
+  $("restart-msg").textContent =
+    "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local de forma segura.";
   overlay.classList.remove("hidden");
 
   try {
@@ -1306,27 +1333,27 @@ async function confirmShutdownSession() {
       body: JSON.stringify({ cerrar_edge: true, detener_servidor: true }),
     });
   } catch {
-    // Si el servidor cerró inmediatamente la conexión, continuar con el cierre de pantalla
+    // Si el servidor concluyó la conexión al instante, continuar con el cierre de pestaña
   }
 
-  $("restart-title").textContent = "Sesión cerrada correctamente";
+  $("restart-title").textContent = "Sesión finalizada correctamente";
   $("restart-msg").textContent =
-    "Se cerraron la pantalla de captura y la ventana de SINBA. Ya puedes cerrar esta pestaña.";
+    "Se cerraron de forma segura la consola de captura y la ventana de SINBA. Puede cerrar esta pestaña.";
   setTimeout(() => {
     try {
       window.open("", "_self");
       window.close();
     } catch {}
-  }, 450);
+  }, 500);
 }
 
-/* EVENT WIRING */
+/* REGISTRO DE EVENTOS */
 function initEvents() {
   $("input-folio-inicial").addEventListener("input", updateFolioInitialPreview);
   $("input-folio-inicial").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (state.session.registros || []).length > 0) {
       e.preventDefault();
-      syncFolioPeriodToSession(true, false).catch((err) => showToast("Error al recalcular", err.message, "err"));
+      syncFolioPeriodToSession(true, false).catch((err) => showToast("Error al recalcular folios", err.message, "err"));
     }
   });
 
@@ -1360,7 +1387,7 @@ function initEvents() {
     );
   });
 
-  // Términos de uso y seguridad
+  // Términos de uso, privacidad y propiedad intelectual
   const onOpenTermsClick = () => openTermsModal(!isTermsAccepted());
   $("btn-open-terminos").addEventListener("click", onOpenTermsClick);
   const btnTermsTop = $("btn-open-terminos-top");
@@ -1382,14 +1409,14 @@ function initEvents() {
     $("terminos-backdrop").classList.add("hidden");
     showToast(
       "Términos aceptados",
-      "Puedes consultar la política de uso y seguridad en cualquier momento desde el enlace inferior.",
+      "Puede consultar la política de uso, privacidad y autoría en cualquier momento desde el pie de página.",
       "ok",
       [],
       4500
     );
   });
 
-  // Modal de salida
+  // Modal de finalización de sesión
   $("btn-open-exit").addEventListener("click", openExitModal);
   $("btn-close-exit").addEventListener("click", closeExitModal);
   $("btn-cancel-exit").addEventListener("click", closeExitModal);
@@ -1406,10 +1433,16 @@ function initEvents() {
     if (!$("terminos-backdrop").classList.contains("hidden")) closeTermsModal();
   });
 
-  // Dropzone
+  // Dropzone de PDF
   const dz = $("pdf-dropzone");
   const fileInput = $("input-pdf-file");
   dz.addEventListener("click", () => fileInput.click());
+  dz.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fileInput.click();
+    }
+  });
   fileInput.addEventListener("change", () => {
     if (fileInput.files && fileInput.files[0]) {
       state.selectedFile = fileInput.files[0];
@@ -1437,25 +1470,25 @@ function initEvents() {
     if ($("select-local-pdf").value) {
       state.selectedFile = null;
       fileInput.value = "";
-      $("selected-pdf-label").textContent = `Local: ${$("select-local-pdf").value}`;
+      $("selected-pdf-label").textContent = `Documento local: ${$("select-local-pdf").value}`;
     }
   });
 
   $("btn-process-pdf").addEventListener("click", handleProcessPdf);
 
-  // Status & topbar
+  // Controles de barra superior
   $("btn-refresh-status").addEventListener("click", refreshStatus);
   $("select-ollama-model").addEventListener("change", (e) => {
     state.ollamaModel = e.target.value;
-    $("chat-model-label").textContent = `Modelo activo: ${state.ollamaModel}`;
+    $("chat-model-label").textContent = `Modelo local activo: ${state.ollamaModel}`;
   });
   $("btn-launch-edge").addEventListener("click", async () => {
     try {
       const res = await apiFetch("/api/edge/launch", { method: "POST" });
       showToast("Microsoft Edge iniciado", res.mensaje, "ok", [], 7000);
-      setTimeout(refreshStatus, 2500);
+      setTimeout(refreshStatus, 2200);
     } catch (err) {
-      showToast("No se pudo abrir Edge", err.message, "err");
+      showToast("No se pudo iniciar Microsoft Edge", err.message, "err");
     }
   });
   $("btn-toggle-chat").addEventListener("click", () => {
@@ -1467,7 +1500,7 @@ function initEvents() {
     applyTheme(next, true);
   });
 
-  // Updates modal & banner controls
+  // Actualizaciones del sistema
   const triggerManualZip = () => {
     const zipInput = $("input-update-zip");
     zipInput.value = "";
@@ -1494,12 +1527,12 @@ function initEvents() {
     }
   });
 
-  // Reglas modal
+  // Lineamientos SINBA
   $("btn-open-reglas").addEventListener("click", async () => {
     $("reglas-backdrop").classList.remove("hidden");
     try {
       const data = await apiFetch("/api/reglas");
-      $("reglas-content").textContent = data.contenido || "No se encontró reglas_de_captura_sinba.md";
+      $("reglas-content").textContent = data.contenido || "No se encontró el archivo reglas_de_captura_sinba.md.";
     } catch (err) {
       $("reglas-content").textContent = err.message;
     }
@@ -1509,7 +1542,7 @@ function initEvents() {
     if (e.target === $("reglas-backdrop")) $("reglas-backdrop").classList.add("hidden");
   });
 
-  // Filters & toolbar
+  // Filtros y barra de lote
   document.querySelectorAll(".chip[data-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".chip[data-filter]").forEach((b) => b.classList.remove("active"));
@@ -1526,8 +1559,8 @@ function initEvents() {
 
   $("btn-reseq-all").addEventListener("click", async () => {
     const v = Number($("input-reseq-base").value);
-    if (!v || v <= 0) {
-      showToast("Consecutivo requerido", "Escribe un número mayor a 0 en 'Desde #'.", "warn");
+    if (!Number.isInteger(v) || v < 1 || v > 9999) {
+      showToast("Consecutivo requerido", "Capture un número entero entre 1 y 9999 en el campo 'Desde #'.", "warn");
       return;
     }
     try {
@@ -1535,7 +1568,7 @@ function initEvents() {
       $("input-folio-inicial").value = v;
       updateFolioInitialPreview();
     } catch (err) {
-      showToast("Error al renumerar", err.message, "err");
+      showToast("Error al renumerar folios", err.message, "err");
     }
   });
 
@@ -1548,10 +1581,10 @@ function initEvents() {
     state.selectedPatientId = null;
     closeEditor();
     renderAll();
-    showToast("Lote limpiado", "Puedes cargar un nuevo PDF cuando gustes.", "info", [], 3000);
+    showToast("Lote vaciado", "La sesión quedó limpia para procesar un nuevo documento PDF.", "info", [], 3000);
   });
 
-  // Table delegation (row select, inline consecutivo, cascade, actions)
+  // Delegación de eventos en tabla
   const tbody = $("patients-tbody");
   tbody.addEventListener("click", (e) => {
     const actBtn = e.target.closest("button[data-act]");
@@ -1571,10 +1604,12 @@ function initEvents() {
       e.stopPropagation();
       const idx = Number(cascadeBtn.dataset.cascadeIdx);
       const id = cascadeBtn.dataset.cascadeId;
-      const input = tbody.querySelector(`input[data-consec-id="${id}"]`);
+      const input = tbody.querySelector(`input[data-consec-id="${CSS.escape(id)}"]`);
       const val = Number(input?.value || 0);
-      if (val > 0) {
-        resequenceFrom(val, idx).catch((err) => showToast("Error", err.message, "err"));
+      if (Number.isInteger(val) && val >= 1 && val <= 9999) {
+        resequenceFrom(val, idx).catch((err) => showToast("Error al renumerar", err.message, "err"));
+      } else {
+        showToast("Consecutivo inválido", "El consecutivo debe estar entre 1 y 9999.", "warn");
       }
       return;
     }
@@ -1603,14 +1638,17 @@ function initEvents() {
     if (!inp) return;
     const id = inp.dataset.consecId;
     const val = Number(inp.value || 0);
-    if (val > 0) {
+    if (Number.isInteger(val) && val >= 1 && val <= 9999) {
       updatePatientFields(id, { consecutivo: val }, true).catch((err) =>
         showToast("Error al actualizar consecutivo", err.message, "err")
       );
+    } else {
+      showToast("Consecutivo inválido", "El consecutivo debe ser un entero entre 1 y 9999.", "warn");
+      renderTable();
     }
   });
 
-  // Editor events
+  // Eventos del panel de edición
   $("btn-close-editor").addEventListener("click", closeEditor);
   $("editor-backdrop").addEventListener("click", (e) => {
     if (e.target === $("editor-backdrop")) closeEditor();
@@ -1638,13 +1676,13 @@ function initEvents() {
     const ceBox = $("ed-ce-rule-box");
     if (esStuv) {
       ceBox.classList.add("active");
-      $("ed-ce-status").textContent = `Causa Externa ACTIVA (CIE-10 '${cie}' inicia con S, T, U o V)`;
+      $("ed-ce-status").textContent = `Causa Externa ACTIVA (CIE-10 '${cie}' corresponde a S, T, U o V)`;
       if (!$("ed-ce-codigo").value) $("ed-ce-codigo").value = "X589";
       if (!$("ed-ce-desc").value) $("ed-ce-desc").value = "SE DESCONOCE";
       if (!$("ed-ce-folio").value) $("ed-ce-folio").value = "9999";
     } else {
       ceBox.classList.remove("active");
-      $("ed-ce-status").textContent = "Causa Externa NO aplica (CIE-10 no inicia con S, T, U o V — dejar vacía)";
+      $("ed-ce-status").textContent = "Causa Externa NO aplicable (CIE-10 fuera de S, T, U, V — permanecerá vacía)";
     }
   });
 
@@ -1653,24 +1691,28 @@ function initEvents() {
     try {
       await updatePatientFields(state.editingPatientId, collectEditorPayload());
     } catch (err) {
-      showToast("Error al guardar", err.message, "err");
+      showToast("Error al guardar cambios", err.message, "err");
     }
   });
 
   $("btn-editor-audit").addEventListener("click", async () => {
     if (!state.editingPatientId) return;
-    await updatePatientFields(state.editingPatientId, collectEditorPayload(), true);
-    await auditSinglePatient(state.editingPatientId);
+    try {
+      await updatePatientFields(state.editingPatientId, collectEditorPayload(), true);
+      await auditSinglePatient(state.editingPatientId);
+    } catch (err) {
+      showToast("Error al validar expediente", err.message, "err");
+    }
   });
 
   $("chk-include-patient").addEventListener("change", (e) => {
     const desc = $("safety-mode-desc");
     if (e.target.checked) {
       desc.innerHTML =
-        "Busca/valida Paciente con parada segura si no aparece o faltan datos, selecciona médico por CURP, omite Procedimientos/Medicamentos/Especialidades y <strong>se detiene siempre antes de <code>#bt_guardar</code></strong>.";
+        "Valida al Paciente con detención segura ante ausencia o datos incompletos, selecciona al profesional por CURP, omite Procedimientos/Medicamentos/Especialidades y <strong>se detiene siempre antes de <code>#bt_guardar</code></strong>.";
     } else {
       desc.innerHTML =
-        "Omite por completo el modal de Paciente, selecciona médico por CURP, omite Procedimientos/Medicamentos/Especialidades y <strong>se detiene siempre antes de <code>#bt_guardar</code></strong>.";
+        "Omite el módulo de Paciente, selecciona al profesional por CURP, omite Procedimientos/Medicamentos/Especialidades y <strong>se detiene siempre antes de <code>#bt_guardar</code></strong>.";
     }
   });
 
@@ -1680,7 +1722,7 @@ function initEvents() {
       await updatePatientFields(state.editingPatientId, collectEditorPayload(), true);
       await fillPatientInEdge(state.editingPatientId, true);
     } catch (err) {
-      showToast("Error al reanudar en Edge", err.message, "err");
+      showToast("Error al reanudar captura", err.message, "err");
     }
   });
 
@@ -1690,11 +1732,11 @@ function initEvents() {
       await updatePatientFields(state.editingPatientId, collectEditorPayload(), true);
       await fillPatientInEdge(state.editingPatientId, false);
     } catch (err) {
-      showToast("Error al llenar en Edge", err.message, "err");
+      showToast("Error al iniciar captura en SINBA", err.message, "err");
     }
   });
 
-  // Chat events
+  // Eventos del asistente local
   $("chat-form").addEventListener("submit", (e) => {
     e.preventDefault();
     sendChatPrompt($("chat-input").value);
@@ -1714,15 +1756,18 @@ function initEvents() {
   $("btn-clear-chat").addEventListener("click", () => {
     state.chatMessages = [];
     $("chat-messages").innerHTML = "";
-    appendChatMessage("assistant", "Conversación reiniciada. Selecciona cualquier expediente y pregúntame lo que necesites.");
+    appendChatMessage(
+      "assistant",
+      "Historial reiniciado. Seleccione un expediente de la tabla para validar lineamientos o consultar observaciones."
+    );
   });
 }
 
-/* SYSTEM UPDATES */
+/* GESTIÓN DE VERSIONES Y ACTUALIZACIONES */
 function renderUpdateModal() {
   const info = state.updateInfo;
   if (!info) return;
-  $("upd-local-ver").textContent = `v${info.version_local || "1.0.0"}`;
+  $("upd-local-ver").textContent = `v${info.version_local || "1.2.0"}`;
   $("upd-remote-ver").textContent = info.version_remota ? `v${info.version_remota}` : "—";
 
   const statusEl = $("upd-status-msg");
@@ -1734,17 +1779,17 @@ function renderUpdateModal() {
     btnNow.classList.remove("hidden");
   } else if (info.estado_check === "actualizado") {
     statusEl.className = "alert-item alert-info";
-    statusEl.textContent = `Tu equipo ya cuenta con la versión más reciente (v${info.version_local}).`;
+    statusEl.textContent = `El equipo cuenta con la versión vigente más reciente (v${info.version_local}).`;
     btnNow.classList.add("hidden");
   } else if (info.estado_check === "sin_configurar") {
     statusEl.className = "alert-item alert-warning";
     statusEl.textContent =
-      "URL de GitHub pendiente de configurar en config_actualizacion.json. Puedes actualizar en cualquier momento usando 'Cargar .zip manual'.";
+      "URL remota pendiente de configurar en config_actualizacion.json. Puede actualizar de forma local mediante 'Cargar paquete .zip'.";
     btnNow.classList.add("hidden");
   } else {
     statusEl.className = "alert-item alert-warning";
     statusEl.textContent =
-      "No se pudo consultar GitHub (sin conexión o red restringida). Puedes aplicar una actualización offline con 'Cargar .zip manual'.";
+      "No fue posible consultar el repositorio remoto (sin conexión o red restringida). Puede aplicar una actualización local con 'Cargar paquete .zip'.";
     btnNow.classList.add("hidden");
   }
 }
@@ -1753,19 +1798,23 @@ async function checkForUpdates(manual = false) {
   const btnCheck = $("btn-modal-check-updates");
   if (manual && btnCheck) {
     btnCheck.disabled = true;
-    btnCheck.textContent = "Comprobando...";
+    btnCheck.innerHTML = `${svgIcon("icon-refresh")}<span>Verificando...</span>`;
   }
   try {
     const info = await apiFetch(`/api/system/version${manual ? "?force=true" : ""}`);
     state.updateInfo = info;
-    $("version-pill-text").textContent = `v${info.version_local || "1.0.0"}`;
+    const verTxt = `v${info.version_local || "1.2.0"}`;
+    $("version-pill-text").textContent = verTxt;
+    const footerVer = $("footer-version");
+    if (footerVer) footerVer.textContent = verTxt;
 
     const pillBtn = $("btn-open-updates");
     const banner = $("update-banner");
     if (info.actualizacion_disponible) {
       pillBtn.classList.add("has-update");
       $("update-banner-ver").textContent = `Nueva versión v${info.version_remota} (actual v${info.version_local})`;
-      $("update-banner-notes").textContent = info.notas_remota || "Hay mejoras disponibles para Captura SINBA.";
+      $("update-banner-notes").textContent =
+        info.notas_remota || "Se encuentran disponibles mejoras institucionales para Captura SINBA.";
       banner.classList.remove("hidden");
     } else {
       pillBtn.classList.remove("has-update");
@@ -1774,21 +1823,21 @@ async function checkForUpdates(manual = false) {
     renderUpdateModal();
     if (manual && !info.actualizacion_disponible) {
       showToast(
-        `Versión actual v${info.version_local}`,
+        `Versión instalada ${verTxt}`,
         info.estado_check === "actualizado"
-          ? "No hay versiones nuevas pendientes."
-          : "Sin respuesta remota; puedes usar 'Cargar .zip manual'.",
+          ? "No existen versiones nuevas pendientes."
+          : "Sin respuesta remota; puede utilizar 'Cargar paquete .zip'.",
         "info",
         [],
         4000
       );
     }
   } catch {
-    // Nunca trabar la app si falla la comprobación en segundo plano
+    // Nunca interrumpir la operación por falla de consulta remota
   } finally {
     if (manual && btnCheck) {
       btnCheck.disabled = false;
-      btnCheck.textContent = "↻ Buscar actualizaciones";
+      btnCheck.innerHTML = `${svgIcon("icon-refresh")}<span>Verificar actualizaciones</span>`;
     }
   }
 }
@@ -1800,8 +1849,8 @@ async function waitForServerAndReload() {
     try {
       const resp = await fetch("/api/system/version", { cache: "no-store" });
       if (resp.ok) {
-        $("restart-title").textContent = "¡Actualización completada!";
-        $("restart-msg").textContent = "Recargando la aplicación...";
+        $("restart-title").textContent = "Actualización completada";
+        $("restart-msg").textContent = "Recargando el sistema...";
         setTimeout(() => window.location.reload(), 500);
         return;
       }
@@ -1809,7 +1858,8 @@ async function waitForServerAndReload() {
     await new Promise((r) => setTimeout(r, 1100));
   }
   $("restart-title").textContent = "Reinicio pendiente";
-  $("restart-msg").textContent = "Actualización aplicada. Recarga la página manualmente si el servidor tardó en iniciar.";
+  $("restart-msg").textContent =
+    "Actualización aplicada. Recargue manualmente la vista si el servicio local tardó en restablecerse.";
 }
 
 async function runSystemUpdate(zipFile = null) {
@@ -1818,7 +1868,7 @@ async function runSystemUpdate(zipFile = null) {
     ? `Instalando ${zipFile.name}...`
     : "Descargando actualización...";
   $("restart-msg").textContent =
-    "Reemplazando archivos de código (sin tocar sesion_actual.json ni edge_perfil_sinba).";
+    "Reemplazando archivos de código autorizado (se preservan sesion_actual.json y edge_perfil_sinba).";
   overlay.classList.remove("hidden");
   $("updates-backdrop").classList.add("hidden");
 
@@ -1830,7 +1880,7 @@ async function runSystemUpdate(zipFile = null) {
     fd.append("reiniciar", "true");
     const res = await apiFetch("/api/system/update", { method: "POST", body: fd });
     $("restart-title").textContent = `Actualizado a v${res.version_nueva}`;
-    $("restart-msg").textContent = `${res.total_archivos} archivo(s) actualizados. Reiniciando servidor local...`;
+    $("restart-msg").textContent = `${res.total_archivos} archivo(s) actualizados. Reiniciando el servicio local...`;
     if (res.reiniciando) {
       waitForServerAndReload();
     } else {
@@ -1840,12 +1890,27 @@ async function runSystemUpdate(zipFile = null) {
     }
   } catch (err) {
     overlay.classList.add("hidden");
-    showToast("No se pudo actualizar", err.message, "err", [], 8000);
+    showToast("No se pudo aplicar la actualización", err.message, "err", [], 8000);
+  }
+}
+
+function syncTopbarHeightVar() {
+  const topbar = document.querySelector(".topbar");
+  if (!topbar) return;
+  const update = () => {
+    document.documentElement.style.setProperty("--topbar-h", `${Math.ceil(topbar.getBoundingClientRect().height)}px`);
+  };
+  update();
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(update).observe(topbar);
+  } else {
+    window.addEventListener("resize", update);
   }
 }
 
 (async function bootstrap() {
   initTheme();
+  syncTopbarHeightVar();
   initFolioPeriod();
   initEvents();
   checkFirstUseTerms();

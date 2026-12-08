@@ -1,3 +1,8 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026 Leonel Antonio Parra Guzmán. Todos los derechos reservados.
+# Sistema de Asistencia para Captura SINBA — Uso administrativo interno autorizado.
+# Prohibida su reproducción, redistribución o apropiación no autorizada.
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -10,6 +15,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -26,8 +32,9 @@ CDP_PORT = int(os.environ.get("SINBA_CDP_PORT", "9222"))
 CDP_URL = f"http://localhost:{CDP_PORT}"
 SINBA_URL = "https://sinba.salud.gob.mx/SIS-SEUL/08_Chihuahua"
 
-# Lock global para evitar que dos solicitudes simultáneas manipulen Edge a la vez
+# Locks globales para serializar operaciones y lanzamientos de Microsoft Edge
 _EDGE_LOCK = threading.Lock()
+_EDGE_LAUNCH_LOCK = threading.Lock()
 
 
 def cargar_expediente(ruta: Path = EXPEDIENTE_PATH) -> dict[str, Any]:
@@ -197,51 +204,88 @@ def abrir_edge_depuracion(
     cdp_port: int | None = None,
     profile_dir: Path = EDGE_PROFILE_DIR,
 ) -> dict[str, Any]:
-    """Inicia Microsoft Edge con --remote-debugging-port=9222 usando el perfil local edge_perfil_sinba."""
+    """Inicia Microsoft Edge con --remote-debugging-port=9222 restringido a 127.0.0.1."""
     puerto = int(cdp_port or CDP_PORT)
-    cdp_url = f"http://localhost:{puerto}"
-    estado = verificar_edge_cdp(cdp_url=cdp_url)
-    if estado["conectado"]:
-        return {"ok": True, "mensaje": f"Edge ya está activo en el puerto {puerto}.", "estado": estado}
+    if not (1024 <= puerto <= 65535):
+        return {"ok": False, "mensaje": f"Puerto CDP inválido: {puerto}."}
+    cdp_url = f"http://127.0.0.1:{puerto}"
 
-    edge_exe = localizar_edge_exe()
-    if not edge_exe:
+    with _EDGE_LAUNCH_LOCK:
+        estado = verificar_edge_cdp(cdp_url=cdp_url)
+        if estado["conectado"]:
+            return {"ok": True, "mensaje": f"Microsoft Edge ya está activo en el puerto {puerto}.", "estado": estado}
+
+        edge_exe = localizar_edge_exe()
+        if not edge_exe:
+            return {
+                "ok": False,
+                "mensaje": "No se encontró msedge.exe en las rutas habituales de Windows.",
+            }
+
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            edge_exe,
+            f"--remote-debugging-port={puerto}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            url,
+        ]
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+        )
+
+        # Esperar brevemente a que el puerto CDP responda para mayor estabilidad inicial
+        estado_post = estado
+        for _ in range(12):
+            time.sleep(0.25)
+            estado_post = verificar_edge_cdp(cdp_url=cdp_url, timeout=0.4)
+            if estado_post["conectado"]:
+                break
+
         return {
-            "ok": False,
-            "mensaje": "No se encontró msedge.exe en las rutas habituales de Windows.",
+            "ok": True,
+            "pid": proc.pid,
+            "cdp_listo": bool(estado_post.get("conectado")),
+            "estado": estado_post,
+            "mensaje": (
+                f"Microsoft Edge iniciado en 127.0.0.1:{puerto}. "
+                "Inicie sesión en SINBA y abra el formulario de captura."
+            ),
         }
 
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        edge_exe,
-        f"--remote-debugging-port={puerto}",
-        f"--user-data-dir={profile_dir}",
-        "--no-first-run",
-        url,
-    ]
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creation_flags,
-    )
-    return {
-        "ok": True,
-        "pid": proc.pid,
-        "mensaje": f"Microsoft Edge iniciado con --remote-debugging-port={puerto}. Inicia sesión en SINBA y abre el formulario de captura.",
-        "comando": " ".join(cmd),
-    }
+
+def _resolver_cdp_ws_url(cdp_url: str = CDP_URL, timeout: float = 2.0) -> str:
+    """Resuelve el endpoint ws:// de Edge CDP sin pasar por proxies HTTP corporativos."""
+    version_url = f"{cdp_url.rstrip('/')}/json/version".replace("://localhost:", "://127.0.0.1:")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(version_url, timeout=timeout) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+    ws_url = str(info.get("webSocketDebuggerUrl") or "").strip()
+    if not ws_url:
+        raise RuntimeError("Microsoft Edge no devolvió webSocketDebuggerUrl en /json/version.")
+    return ws_url.replace("://localhost:", "://127.0.0.1:")
+
+
+def _asegurar_no_proxy_loopback() -> None:
+    """Garantiza que Playwright/Node no envíe tráfico de 127.0.0.1 por un proxy corporativo."""
+    actual = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    partes = [p.strip() for p in actual.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in partes:
+            partes.append(host)
+    nuevo = ",".join(partes)
+    os.environ["NO_PROXY"] = nuevo
+    os.environ["no_proxy"] = nuevo
 
 
 def _enviar_cdp_browser_close(cdp_url: str, timeout: float = 1.5) -> bool:
     """Solicita cierre limpio de Edge vía Chrome DevTools Protocol (Browser.close)."""
-    version_url = f"{cdp_url.rstrip('/')}/json/version".replace("://localhost:", "://127.0.0.1:")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(version_url, timeout=timeout) as resp:
-            info = json.loads(resp.read().decode("utf-8"))
-        ws_url = str(info.get("webSocketDebuggerUrl") or "").strip()
+        ws_url = _resolver_cdp_ws_url(cdp_url, timeout=timeout)
         if not ws_url:
             return False
 
@@ -302,18 +346,29 @@ def cerrar_edge_sinba(
     cdp_cerrado = _enviar_cdp_browser_close(cdp_url, timeout=1.5)
 
     if cdp_cerrado:
-        for _ in range(15):
+        for _ in range(20):
             if not verificar_edge_cdp(cdp_url=cdp_url, timeout=0.25)["conectado"]:
                 break
             time.sleep(0.12)
 
     pids_terminados: list[int] = []
     if sys.platform == "win32":
+        profile_abs = str(profile_dir.resolve())
         profile_name = profile_dir.name
         port_flag = f"--remote-debugging-port={puerto}"
         ps_script = (
+            "$profAbs = $env:SINBA_TARGET_PROFILE_DIR; "
+            "$profName = $env:SINBA_TARGET_PROFILE_NAME; "
+            "$portFlag = $env:SINBA_TARGET_PORT_FLAG; "
             "$procs = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ $_.CommandLine -and ($_.CommandLine -like '*{profile_name}*' -or $_.CommandLine -like '*{port_flag}*') }}; "
+            "Where-Object { "
+            "  $cl = $_.CommandLine; "
+            "  $cl -and ( "
+            "    ($profAbs -and $cl.IndexOf($profAbs, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or "
+            "    ($profName -and $cl.IndexOf($profName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or "
+            "    ($portFlag -and $cl.IndexOf($portFlag, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) "
+            "  ) "
+            "}; "
             "$killed = @(); "
             "foreach ($p in $procs) { "
             "  try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; $killed += $p.ProcessId } catch {} "
@@ -321,12 +376,17 @@ def cerrar_edge_sinba(
             "$killed | ConvertTo-Json -Compress"
         )
         try:
+            ps_env = os.environ.copy()
+            ps_env["SINBA_TARGET_PROFILE_DIR"] = profile_abs
+            ps_env["SINBA_TARGET_PROFILE_NAME"] = profile_name
+            ps_env["SINBA_TARGET_PORT_FLAG"] = port_flag
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
                 capture_output=True,
                 text=True,
                 timeout=6,
+                env=ps_env,
                 creationflags=creation_flags,
             )
             out = (proc.stdout or "").strip()
@@ -1838,7 +1898,18 @@ def llenar_expediente_en_edge(
     """
     if guardar_json_actual:
         try:
-            EXPEDIENTE_PATH.write_text(json.dumps(exp, indent=2, ensure_ascii=False), encoding="utf-8")
+            data_bytes = json.dumps(exp, indent=2, ensure_ascii=False).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=str(BASE_DIR), prefix=".exp_", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f_tmp:
+                    f_tmp.write(data_bytes)
+                    f_tmp.flush()
+                os.replace(tmp_name, EXPEDIENTE_PATH)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
         except Exception:
             pass
 
@@ -1849,17 +1920,32 @@ def llenar_expediente_en_edge(
         estado_edge = verificar_edge_cdp(cdp_url)
         if not estado_edge["conectado"]:
             raise RuntimeError(
-                "No se pudo conectar a Microsoft Edge en http://localhost:9222. "
-                "Abre Edge con --remote-debugging-port=9222 e inicia sesión en SINBA."
+                "No se pudo conectar a Microsoft Edge en http://127.0.0.1:9222. "
+                "Inicie Microsoft Edge con depuración remota e ingrese a SINBA."
             )
         if not estado_edge["sinba_abierto"]:
             raise RuntimeError(
-                "Edge está abierto en el puerto 9222, pero no se encontró ninguna pestaña con sinba.salud.gob.mx."
+                "Microsoft Edge está activo en el puerto 9222, pero no se encontró ninguna pestaña con sinba.salud.gob.mx."
             )
 
         cdp_directo = cdp_url.replace("://localhost:", "://127.0.0.1:")
+        _asegurar_no_proxy_loopback()
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(cdp_directo)
+            browser = None
+            ultimo_error: Exception | None = None
+            for intento in range(2):
+                try:
+                    ws_endpoint = _resolver_cdp_ws_url(cdp_directo, timeout=2.5)
+                    browser = p.chromium.connect_over_cdp(ws_endpoint, timeout=15000)
+                    break
+                except Exception as exc:
+                    ultimo_error = exc
+                    if intento == 0:
+                        time.sleep(0.45)
+            if browser is None:
+                raise RuntimeError(
+                    f"No se pudo establecer conexión CDP estable con Microsoft Edge: {ultimo_error}"
+                ) from ultimo_error
             page = buscar_pagina_sinba(browser)
             page.bring_to_front()
             frame = page.frame_locator("iframe").first

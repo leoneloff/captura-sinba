@@ -1,3 +1,8 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026 Leonel Antonio Parra Guzmán. Todos los derechos reservados.
+# Sistema de Asistencia para Captura SINBA — Uso administrativo interno autorizado.
+# Prohibida su reproducción, redistribución o apropiación no autorizada.
+
 from __future__ import annotations
 
 import json
@@ -5,6 +10,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -69,7 +75,22 @@ def _elegir_modelo_default(modelos: list[str]) -> str:
 
 
 def _get_ollama_base_url() -> str:
-    return os.environ.get("OLLAMA_BASE_URL", OLLAMA_BASE_URL).rstrip("/")
+    """Restringe Ollama estrictamente a loopback local para proteger datos clínicos."""
+    candidata = os.environ.get("OLLAMA_BASE_URL", OLLAMA_BASE_URL).strip().rstrip("/")
+    try:
+        parsed = urlparse(candidata)
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            return candidata
+    except Exception:
+        pass
+    return "http://127.0.0.1:11434"
+
+
+def _es_modelo_remoto_o_nube(nombre: str, meta: dict[str, Any] | None = None) -> bool:
+    if meta and (meta.get("remote_host") or meta.get("remote_model")):
+        return True
+    low = (nombre or "").strip().lower()
+    return ":cloud" in low or low.endswith("-cloud")
 
 
 async def obtener_estado_ollama(timeout_sec: float = 3.0) -> dict[str, Any]:
@@ -86,7 +107,11 @@ async def obtener_estado_ollama(timeout_sec: float = 3.0) -> dict[str, Any]:
                         "error": f"HTTP {resp.status}",
                     }
                 data = await resp.json()
-                modelos = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+                modelos = [
+                    m.get("name", "")
+                    for m in data.get("models", [])
+                    if m.get("name") and not _es_modelo_remoto_o_nube(m.get("name", ""), m)
+                ]
                 return {
                     "conectado": True,
                     "modelos": modelos,
@@ -200,6 +225,18 @@ async def auditar_expediente_ollama(
         }
 
     modelo_usar = modelo or estado_ollama["modelo_default"]
+    if _es_modelo_remoto_o_nube(modelo_usar):
+        modelo_usar = estado_ollama["modelo_default"]
+    if not estado_ollama.get("modelos") or _es_modelo_remoto_o_nube(modelo_usar):
+        return {
+            "ok": False,
+            "modelo": modelo_usar,
+            "estado_auditoria": "ERROR",
+            "resumen": "No hay un modelo local offline disponible en Ollama (los modelos en la nube están bloqueados por privacidad clínica).",
+            "alertas": [],
+            "sugerencias": {},
+            "error": "Modelo remoto bloqueado por política de privacidad local.",
+        }
     reglas = leer_reglas_sinba()
     resumen_exp = _resumen_expediente_para_ia(registro)
 
@@ -314,6 +351,16 @@ async def chat_con_ollama(
         }
 
     modelo_usar = modelo or estado_ollama["modelo_default"]
+    if _es_modelo_remoto_o_nube(modelo_usar):
+        modelo_usar = estado_ollama["modelo_default"]
+    if not estado_ollama.get("modelos") or _es_modelo_remoto_o_nube(modelo_usar):
+        return {
+            "ok": False,
+            "modelo": modelo_usar,
+            "respuesta": "No hay un modelo local offline disponible en Ollama. Los modelos en la nube están deshabilitados para proteger la confidencialidad clínica.",
+            "cambios_sugeridos": {},
+            "error": "Modelo remoto bloqueado por política de privacidad local.",
+        }
     reglas = leer_reglas_sinba()
 
     contexto_exp = (

@@ -10,6 +10,12 @@ __pycache__/
 venv/
 *.log
 
+# Credenciales y variables de entorno locales
+.env
+.env.*
+*.key
+*.pem
+
 # Datos clínicos, sesiones y archivos locales sensibles
 sesion_actual.json
 expediente_actual.json
@@ -24,3 +30,6 @@ lote_listo.json
 *.bak
 *.bak*.py
 *.tmp
+.sesion_*.tmp
+.exp_*.tmp
+.upd_*.tmp

@@ -1,3 +1,8 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026 Leonel Antonio Parra Guzmán. Todos los derechos reservados.
+# Sistema de Asistencia para Captura SINBA — Uso administrativo interno autorizado.
+# Prohibida su reproducción, redistribución o apropiación no autorizada.
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta

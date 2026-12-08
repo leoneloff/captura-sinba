@@ -1,23 +1,35 @@
+# -*- coding: utf-8 -*-
+# Copyright (c) 2026 Leonel Antonio Parra Guzmán. Todos los derechos reservados.
+# Sistema de Asistencia para Captura SINBA — Uso administrativo interno autorizado.
+# Prohibida su reproducción, redistribución o apropiación no autorizada.
+
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
-from typing import Any
+import threading
+from typing import Annotated, Any
+from urllib.parse import urlparse
 import zipfile
 
 import aiohttp
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response
 
 import llenar_sinba
 import ollama_service
@@ -35,6 +47,7 @@ ARCHIVOS_EXCLUIDOS_UPDATE = {
     "expediente_actual.json",
     "lote_listo.json",
     "config_actualizacion.json",
+    ".env",
 }
 CARPETAS_EXCLUIDAS_UPDATE = {
     "edge_perfil_sinba",
@@ -52,18 +65,262 @@ NOMBRES_RAIZ_PERMITIDOS = {
     "iniciar_sinba.bat",
 }
 EXTS_STATIC_PERMITIDAS = {".html", ".css", ".js", ".svg", ".ico", ".png", ".json", ".woff2"}
+
 RESTART_EXIT_CODE = 42
 SHUTDOWN_EXIT_CODE = 43
 
-app = FastAPI(
-    title="SINBA Urgencias · Captura Directa PDF",
-    version="1.1.0",
+# Límites de seguridad y validación
+MAX_FOLIO = 9999
+MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_ZIP_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB (anti zip-bomb)
+MAX_ZIP_FILES = 500
+PDF_MAGIC = b"%PDF-"
+
+# Timeouts acotados para estabilidad Edge CDP
+CDP_STATUS_TIMEOUT = 4.0
+CDP_LAUNCH_TIMEOUT = 10.0
+CDP_FILL_TIMEOUT = 90.0
+CDP_SHUTDOWN_TIMEOUT = 6.0
+
+PATIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+SAFE_UPDATE_SEGMENT_RE = re.compile(r"^[\w\-. ]+$")
+SAFE_PDF_NAME_RE = re.compile(r"^[\w\-. ()áéíóúÁÉÍÓÚñÑüÜ]+$")
+ESTADOS_PERMITIDOS = {"Pendiente", "Requiere revisión manual", "Listo", "Llenado"}
+DOMICILIO_KEYS = {
+    "entidad",
+    "municipio",
+    "localidad",
+    "codigo_postal",
+    "nombre_vialidad",
+    "numero_exterior",
+    "nombre_asentamiento",
+    "telefono",
+}
+CAUSA_EXTERNA_KEYS = {"aplica", "codigo_cie", "descripcion", "folio_lesion"}
+
+BLOCKED_NETWORKS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
 )
+
+_SESSION_LOCK = asyncio.Lock()
+_EDGE_FILL_LOCK = asyncio.Lock()
+_SHUTDOWN_LOCK = asyncio.Lock()
+_shutdown_in_progress = False
+_server_ref: Any = None
+_exit_code_override: int | None = None
+
+
+def _leer_version_local() -> dict[str, Any]:
+    default = {"version": "1.2.0", "fecha": "", "notas": ""}
+    if not VERSION_PATH.exists():
+        return default
+    try:
+        data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "version": str(data.get("version") or "1.2.0").strip(),
+                "fecha": str(data.get("fecha") or "").strip(),
+                "notas": str(data.get("notas") or "").strip(),
+            }
+    except Exception:
+        pass
+    return default
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    # Asegurar persistencia limpia de buffers al terminar el ciclo de vida
+    try:
+        if sys.stdout and not sys.stdout.closed:
+            sys.stdout.flush()
+        if sys.stderr and not sys.stderr.closed:
+            sys.stderr.flush()
+    except Exception:
+        pass
+
+
+app = FastAPI(
+    title="Sistema de Asistencia para Captura SINBA",
+    version=_leer_version_local()["version"],
+    lifespan=_lifespan,
+)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        resp: Response = await call_next(request)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'self'; "
+            "font-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'; "
+            "object-src 'none'"
+        )
+        if request.url.path.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-store, max-age=0, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+        return resp
+
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-_SESSION_LOCK = asyncio.Lock()
+
+# ---------------------------------------------------------------------------
+# Utilidades de sanitización y validación estricta
+# ---------------------------------------------------------------------------
+
+
+def _sanitizar_texto(valor: Any, max_len: int = 300) -> str:
+    texto = str(valor if valor is not None else "")
+    limpio = "".join(ch for ch in texto if ch >= " " or ch == "\t").strip()
+    return limpio[:max_len]
+
+
+def _validar_mes_folio_estricto(raw: Any, permitir_vacio: bool = True) -> str:
+    texto = str(raw if raw is not None else "").strip()
+    if not texto:
+        if permitir_vacio:
+            return ""
+        raise HTTPException(status_code=400, detail="El mes de folio (MM) es obligatorio (01 a 12).")
+    if not re.fullmatch(r"\d{1,2}", texto):
+        raise HTTPException(
+            status_code=400,
+            detail="El mes de folio (MM) debe ser numérico entre 01 y 12.",
+        )
+    num = int(texto)
+    if not (1 <= num <= 12):
+        raise HTTPException(
+            status_code=400,
+            detail="El mes de folio (MM) debe estar entre 01 y 12.",
+        )
+    return f"{num:02d}"
+
+
+def _validar_anio_folio_estricto(raw: Any, permitir_vacio: bool = True) -> str:
+    texto = str(raw if raw is not None else "").strip()
+    if not texto:
+        if permitir_vacio:
+            return ""
+        raise HTTPException(
+            status_code=400,
+            detail="El año de folio (AA) es obligatorio (2 dígitos, ej. 26).",
+        )
+    if re.fullmatch(r"\d{2}", texto):
+        return texto
+    if re.fullmatch(r"20\d{2}", texto):
+        return texto[-2:]
+    raise HTTPException(
+        status_code=400,
+        detail="El año de folio (AA) debe ser un valor numérico de 2 dígitos (ej. 26) o 4 dígitos (ej. 2026).",
+    )
+
+
+def _validar_folio_inicial_estricto(raw: Any, obligatorio: bool = True) -> int | None:
+    texto = str(raw if raw is not None else "").strip()
+    if not texto:
+        if obligatorio:
+            raise HTTPException(
+                status_code=400,
+                detail="Debe capturar el folio consecutivo inicial de Estadística (entero entre 1 y 9999) antes de procesar el PDF.",
+            )
+        return None
+    if not re.fullmatch(r"\d{1,4}", texto):
+        raise HTTPException(
+            status_code=400,
+            detail=f"El folio consecutivo inicial debe ser un número entero entre 1 y {MAX_FOLIO}.",
+        )
+    valor = int(texto)
+    if not (1 <= valor <= MAX_FOLIO):
+        raise HTTPException(
+            status_code=400,
+            detail=f"El folio consecutivo inicial debe estar entre 1 y {MAX_FOLIO}.",
+        )
+    return valor
+
+
+def _validar_patient_id(patient_id: str) -> str:
+    limpio = (patient_id or "").strip()
+    if not PATIENT_ID_RE.fullmatch(limpio):
+        raise HTTPException(status_code=400, detail="Identificador de expediente inválido.")
+    return limpio
+
+
+def _validar_nombre_archivo_pdf_subido(nombre: str) -> str:
+    limpio = Path((nombre or "").replace("\\", "/")).name.strip()
+    if (
+        not limpio
+        or "\x00" in limpio
+        or limpio.startswith(".")
+        or not limpio.lower().endswith(".pdf")
+        or len(limpio) > 220
+    ):
+        raise HTTPException(status_code=400, detail="Nombre de archivo PDF inválido. Solo se permiten archivos .pdf.")
+    return _sanitizar_texto(limpio, max_len=220)
+
+
+def _validar_y_leer_pdf_local(local_filename: str) -> tuple[bytes, str]:
+    raw = (local_filename or "").strip()
+    if (
+        not raw
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or ":" in raw
+        or "\x00" in raw
+        or raw.startswith(".")
+        or len(raw) > 220
+        or not SAFE_PDF_NAME_RE.fullmatch(raw)
+        or not raw.lower().endswith(".pdf")
+    ):
+        raise HTTPException(status_code=400, detail="Nombre de archivo PDF local inválido.")
+
+    candidato_raw = BASE_DIR / raw
+    if candidato_raw.is_symlink():
+        raise HTTPException(status_code=400, detail="No se permiten enlaces simbólicos como origen de PDF.")
+
+    candidato = candidato_raw.resolve()
+    if candidato.parent != BASE_DIR or not candidato.is_file() or candidato.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=404, detail=f"No se encontró el archivo PDF local '{raw}'.")
+
+    size = candidato.stat().st_size
+    if size <= 0:
+        raise HTTPException(status_code=400, detail="El archivo PDF local está vacío.")
+    if size > MAX_PDF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"El archivo PDF local excede el tamaño máximo permitido ({MAX_PDF_BYTES // (1024 * 1024)} MB).",
+        )
+
+    contenido = candidato.read_bytes()
+    if not contenido.startswith(PDF_MAGIC):
+        raise HTTPException(
+            status_code=400,
+            detail="El archivo local no cuenta con firma binaria PDF válida (%PDF-).",
+        )
+    return contenido, candidato.name
 
 
 def _mes_anio_default() -> tuple[str, str]:
@@ -97,7 +354,10 @@ def _cargar_sesion() -> dict[str, Any]:
             data["anio_folio"] = pdf_parser.normalizar_anio_folio(data.get("anio_folio")) or aa_def
             regs = data["registros"]
             if regs and any(
-                "tiene_curp_valida" not in r or "mujer_edad_fertil" not in r or "mes_folio" not in r or "anio_folio" not in r
+                "tiene_curp_valida" not in r
+                or "mujer_edad_fertil" not in r
+                or "mes_folio" not in r
+                or "anio_folio" not in r
                 for r in regs
             ):
                 data["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(regs)
@@ -107,59 +367,189 @@ def _cargar_sesion() -> dict[str, Any]:
     return _sesion_vacia()
 
 
+def _guardar_sesion_atomico(sesion: dict[str, Any]) -> None:
+    payload = json.dumps(sesion, indent=2, ensure_ascii=False).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=str(BASE_DIR), prefix=".sesion_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f_tmp:
+            f_tmp.write(payload)
+            f_tmp.flush()
+            try:
+                os.fsync(f_tmp.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, SESION_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _guardar_sesion(sesion: dict[str, Any]) -> None:
-    SESION_PATH.write_text(json.dumps(sesion, indent=2, ensure_ascii=False), encoding="utf-8")
+    _guardar_sesion_atomico(sesion)
 
 
 def _listar_pdfs_locales() -> list[dict[str, Any]]:
     pdfs = []
     for p in sorted(BASE_DIR.glob("*.pdf"), key=lambda x: x.stat().st_mtime, reverse=True):
-        pdfs.append({
-            "nombre": p.name,
-            "tamano_kb": round(p.stat().st_size / 1024, 1),
-        })
+        if p.is_symlink() or not p.is_file():
+            continue
+        pdfs.append(
+            {
+                "nombre": p.name,
+                "tamano_kb": round(p.stat().st_size / 1024, 1),
+            }
+        )
     return pdfs
 
 
 def _buscar_registro(sesion: dict[str, Any], patient_id: str) -> tuple[int, dict[str, Any]]:
+    pid = _validar_patient_id(patient_id)
     for idx, reg in enumerate(sesion.get("registros", [])):
-        if reg.get("id") == patient_id:
+        if reg.get("id") == pid:
             return idx, reg
-    raise HTTPException(status_code=404, detail=f"No se encontró el expediente '{patient_id}'.")
+    raise HTTPException(status_code=404, detail=f"No se encontró el expediente '{pid}'.")
+
+
+# ---------------------------------------------------------------------------
+# Modelos Pydantic estrictos
+# ---------------------------------------------------------------------------
 
 
 class ResequenceRequest(BaseModel):
-    folio_inicial: int | None = None
-    desde_indice: int = 0
-    mes_folio: str | None = None
-    anio_folio: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    folio_inicial: Annotated[int | None, Field(ge=1, le=MAX_FOLIO)] = None
+    desde_indice: Annotated[int, Field(ge=0, le=10000)] = 0
+    mes_folio: Annotated[str | None, Field(max_length=4)] = None
+    anio_folio: Annotated[str | None, Field(max_length=4)] = None
     incluir_llenados: bool = False
 
 
 class ShutdownRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     cerrar_edge: bool = True
     detener_servidor: bool = True
 
 
 class AuditRequest(BaseModel):
-    model: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    model: Annotated[str | None, Field(max_length=120)] = None
 
 
 class FillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     forzar_profesional: bool = False
     incluir_paciente: bool = True
     reanudar_desde_paciente: bool = False
 
 
 class ChatMessage(BaseModel):
-    role: str
-    content: str
+    model_config = ConfigDict(extra="forbid")
+
+    role: Annotated[str, Field(pattern=r"^(user|assistant|system)$")]
+    content: Annotated[str, Field(min_length=1, max_length=4000)]
 
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessage]
-    patient_id: str | None = None
-    model: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+    messages: Annotated[list[ChatMessage], Field(min_length=1, max_length=30)]
+    patient_id: Annotated[str | None, Field(max_length=64)] = None
+    model: Annotated[str | None, Field(max_length=120)] = None
+
+
+class PatientPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    consecutivo: Annotated[int | str | None, Field()] = None
+    mes_folio: Annotated[str | None, Field(max_length=4)] = None
+    anio_folio: Annotated[str | None, Field(max_length=4)] = None
+    paciente: Annotated[str | None, Field(max_length=200)] = None
+    curp_paciente: Annotated[str | None, Field(max_length=24)] = None
+    fecha_nacimiento: Annotated[str | None, Field(max_length=20)] = None
+    entidad_nacimiento: Annotated[str | None, Field(max_length=100)] = None
+    edad: Annotated[str | None, Field(max_length=30)] = None
+    sexo: Annotated[str | None, Field(max_length=50)] = None
+    derechohabiencia: Annotated[str | None, Field(max_length=80)] = None
+    lgbt: Annotated[str | None, Field(max_length=50)] = None
+    medico: Annotated[str | None, Field(max_length=200)] = None
+    curp_medico: Annotated[str | None, Field(max_length=24)] = None
+    fecha_ingreso: Annotated[str | None, Field(max_length=20)] = None
+    hora_ingreso: Annotated[str | None, Field(max_length=12)] = None
+    fecha_alta: Annotated[str | None, Field(max_length=20)] = None
+    hora_alta: Annotated[str | None, Field(max_length=12)] = None
+    tipo_urgencia: Annotated[str | None, Field(max_length=100)] = None
+    motivo_atencion: Annotated[str | None, Field(max_length=120)] = None
+    tipo_cama: Annotated[str | None, Field(max_length=100)] = None
+    mujer_edad_fertil: Annotated[str | None, Field(max_length=120)] = None
+    semanas_gestacion: Annotated[str | int | None, Field()] = None
+    traslado_transitorio: Annotated[str | None, Field(max_length=50)] = None
+    atencion_prehospitalaria: Annotated[str | None, Field(max_length=50)] = None
+    alta_por: Annotated[str | None, Field(max_length=100)] = None
+    indigena: Annotated[str | None, Field(max_length=50)] = None
+    afromexicano: Annotated[str | None, Field(max_length=50)] = None
+    cie10: Annotated[str | None, Field(max_length=16)] = None
+    descripcion_cie: Annotated[str | None, Field(max_length=350)] = None
+    causa_externa_pdf: Annotated[str | None, Field(max_length=300)] = None
+    hoja_violencia_lesion: Annotated[str | None, Field(max_length=10)] = None
+    estado: Annotated[str | None, Field(max_length=40)] = None
+    domicilio: dict[str, Any] | None = None
+    causa_externa: dict[str, Any] | None = None
+
+    @field_validator("domicilio")
+    @classmethod
+    def _validar_domicilio(cls, v: dict[str, Any] | None) -> dict[str, str] | None:
+        if v is None:
+            return None
+        limpio: dict[str, str] = {}
+        for k, val in v.items():
+            if k in DOMICILIO_KEYS:
+                limpio[k] = _sanitizar_texto(val, max_len=200)
+        return limpio
+
+    @field_validator("causa_externa")
+    @classmethod
+    def _validar_causa_externa(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        limpio: dict[str, Any] = {}
+        for k, val in v.items():
+            if k not in CAUSA_EXTERNA_KEYS:
+                continue
+            if k == "aplica":
+                limpio[k] = bool(val)
+            else:
+                limpio[k] = _sanitizar_texto(val, max_len=200)
+        return limpio
+
+
+# ---------------------------------------------------------------------------
+# Helpers de estabilidad Edge CDP
+# ---------------------------------------------------------------------------
+
+
+async def _run_cdp_with_timeout(func, *args, timeout_sec: float = CDP_FILL_TIMEOUT, **kwargs):
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(func, *args, **kwargs),
+            timeout=timeout_sec,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Tiempo de espera agotado al comunicarse con Microsoft Edge (puerto CDP 9222).",
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Endpoints principales
+# ---------------------------------------------------------------------------
 
 
 @app.get("/")
@@ -169,8 +559,33 @@ async def root():
 
 @app.get("/api/status")
 async def api_status():
+    async def _check_edge_seguro() -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(llenar_sinba.verificar_edge_cdp),
+                timeout=CDP_STATUS_TIMEOUT,
+            )
+        except TimeoutError:
+            return {
+                "conectado": False,
+                "sinba_abierto": False,
+                "url_sinba": "",
+                "titulo_sinba": "",
+                "total_pestanas": 0,
+                "error": "Tiempo de espera agotado al consultar Microsoft Edge CDP.",
+            }
+        except Exception as exc:
+            return {
+                "conectado": False,
+                "sinba_abierto": False,
+                "url_sinba": "",
+                "titulo_sinba": "",
+                "total_pestanas": 0,
+                "error": str(exc),
+            }
+
     edge, ollama = await asyncio.gather(
-        asyncio.to_thread(llenar_sinba.verificar_edge_cdp),
+        _check_edge_seguro(),
         ollama_service.obtener_estado_ollama(),
     )
     return {
@@ -178,14 +593,18 @@ async def api_status():
         "ollama": ollama,
         "catalogos": pdf_parser.CATALOGOS,
         "pdfs_locales": _listar_pdfs_locales(),
+        "captura_en_curso": _EDGE_FILL_LOCK.locked(),
     }
 
 
 @app.post("/api/edge/launch")
 async def api_edge_launch():
-    res = await asyncio.to_thread(llenar_sinba.abrir_edge_depuracion)
+    res = await _run_cdp_with_timeout(
+        llenar_sinba.abrir_edge_depuracion,
+        timeout_sec=CDP_LAUNCH_TIMEOUT,
+    )
     if not res.get("ok"):
-        raise HTTPException(status_code=500, detail=res.get("mensaje", "No se pudo abrir Edge."))
+        raise HTTPException(status_code=500, detail=res.get("mensaje", "No se pudo iniciar Microsoft Edge."))
     return res
 
 
@@ -205,21 +624,9 @@ async def api_terminos():
     }
 
 
-def _leer_version_local() -> dict[str, Any]:
-    default = {"version": "1.0.0", "fecha": "", "notas": ""}
-    if not VERSION_PATH.exists():
-        return default
-    try:
-        data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {
-                "version": str(data.get("version") or "1.0.0").strip(),
-                "fecha": str(data.get("fecha") or "").strip(),
-                "notas": str(data.get("notas") or "").strip(),
-            }
-    except Exception:
-        pass
-    return default
+# ---------------------------------------------------------------------------
+# Actualizaciones del sistema (protegidas contra Zip Slip, Zip Bomb y SSRF)
+# ---------------------------------------------------------------------------
 
 
 def _leer_config_actualizacion() -> dict[str, Any]:
@@ -246,7 +653,46 @@ def _es_url_configurada(url: str) -> bool:
         return False
     if "USUARIO/" in limpia or "/TU_USUARIO/" in limpia or "example.com" in limpia:
         return False
+    try:
+        parsed = urlparse(limpia)
+        if not parsed.hostname:
+            return False
+        if parsed.port and parsed.port not in (80, 443):
+            return False
+    except Exception:
+        return False
     return True
+
+
+def _ip_es_bloqueada(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
+        return True
+    return any(ip_obj in net for net in BLOCKED_NETWORKS)
+
+
+def _validar_url_externa_sin_ssrf(url: str) -> tuple[bool, str]:
+    if not _es_url_configurada(url):
+        return False, "URL de actualización no configurada o con esquema/puerto no permitido."
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").strip()
+    try:
+        ip_directa = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            return False, f"Sin resolución DNS ({exc})"
+        if not infos:
+            return False, "No se pudo resolver el servidor remoto."
+        for _, _, _, _, sockaddr in infos:
+            ip_res = ipaddress.ip_address(sockaddr[0])
+            if _ip_es_bloqueada(ip_res):
+                return False, "Dirección de red interna o reservada bloqueada por política de seguridad."
+        return True, ""
+    else:
+        if _ip_es_bloqueada(ip_directa):
+            return False, "Dirección IP local o privada bloqueada por política de seguridad."
+        return True, ""
 
 
 def _parsear_semver(version_str: str) -> tuple[int, ...]:
@@ -263,17 +709,28 @@ def _es_version_mayor(remota: str, local: str) -> bool:
     return r_pad > l_pad
 
 
+def _es_symlink_zip(info: zipfile.ZipInfo) -> bool:
+    return ((info.external_attr >> 16) & 0o170000) == 0o120000
+
+
 def _extraer_ruta_relativa_permitida(member_name: str, prefijo_comun: str) -> Path | None:
-    rel = member_name.replace("\\", "/")
+    rel = (member_name or "").replace("\\", "/")
+    if "\x00" in rel or "%" in rel:
+        return None
     if prefijo_comun and rel.startswith(prefijo_comun):
         rel = rel[len(prefijo_comun):]
+    if os.path.isabs(rel) or rel.startswith(("/", "\\")):
+        return None
     rel = rel.lstrip("/")
     if not rel or rel.endswith("/"):
         return None
 
     partes = [p for p in rel.split("/") if p]
-    if not partes or any(p in ("..", ".") or ":" in p for p in partes):
+    if not partes:
         return None
+    for p in partes:
+        if p in ("..", ".") or p.startswith(".") or ":" in p or len(p) > 255 or not SAFE_UPDATE_SEGMENT_RE.fullmatch(p):
+            return None
 
     primera_lower = partes[0].lower()
     if primera_lower in CARPETAS_EXCLUIDAS_UPDATE:
@@ -288,7 +745,7 @@ def _extraer_ruta_relativa_permitida(member_name: str, prefijo_comun: str) -> Pa
             return Path(partes[0])
         return None
 
-    if primera_lower == "static":
+    if primera_lower == "static" and len(partes) == 2:
         ext = Path(partes[-1].lower()).suffix
         if ext in EXTS_STATIC_PERMITIDAS:
             return Path(*partes)
@@ -303,29 +760,43 @@ def aplicar_actualizacion_zip(zip_bytes: bytes) -> dict[str, Any]:
     version.json, .bat de arranque y static/), preservando sesion_actual.json,
     config_actualizacion.json y edge_perfil_sinba/.
     """
+    if len(zip_bytes) > MAX_ZIP_BYTES:
+        raise ValueError(f"El paquete de actualización excede el límite de {MAX_ZIP_BYTES // (1024 * 1024)} MB.")
+
     version_anterior = _leer_version_local()["version"]
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
     except zipfile.BadZipFile as exc:
-        raise ValueError("El archivo recibido no es un .zip válido.") from exc
+        raise ValueError("El archivo recibido no es un paquete .zip válido.") from exc
 
     with zf:
-        nombres = [i.filename.replace("\\", "/") for i in zf.infolist() if not i.is_dir()]
+        infos = zf.infolist()
+        if len(infos) > MAX_ZIP_FILES:
+            raise ValueError(f"El paquete .zip excede el máximo de {MAX_ZIP_FILES} entradas permitidas.")
+
+        nombres = [i.filename.replace("\\", "/") for i in infos if not i.is_dir()]
         if not nombres:
             raise ValueError("El archivo .zip está vacío.")
 
-        # Detectar carpeta raíz única (típico de GitHub archive/refs/heads/main.zip)
         primeros_segmentos = {n.split("/", 1)[0] for n in nombres if "/" in n}
         todos_con_barra = all("/" in n for n in nombres)
-        prefijo_comun = f"{next(iter(primeros_segmentos))}/" if (todos_con_barra and len(primeros_segmentos) == 1) else ""
+        prefijo_comun = (
+            f"{next(iter(primeros_segmentos))}/"
+            if (todos_con_barra and len(primeros_segmentos) == 1)
+            else ""
+        )
 
         candidatos: list[tuple[zipfile.ZipInfo, Path]] = []
-        for info in zf.infolist():
-            if info.is_dir():
+        total_uncompressed = 0
+        for info in infos:
+            if info.is_dir() or _es_symlink_zip(info):
                 continue
             rel_path = _extraer_ruta_relativa_permitida(info.filename, prefijo_comun)
             if rel_path is None:
                 continue
+            total_uncompressed += max(0, int(info.file_size))
+            if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError("El paquete .zip excede el tamaño descomprimido máximo permitido.")
             destino = (BASE_DIR / rel_path).resolve()
             if BASE_DIR != destino and BASE_DIR not in destino.parents:
                 continue
@@ -344,6 +815,7 @@ def aplicar_actualizacion_zip(zip_bytes: bytes) -> dict[str, Any]:
             try:
                 with os.fdopen(fd, "wb") as f_tmp:
                     f_tmp.write(contenido)
+                    f_tmp.flush()
                 os.replace(tmp_name, destino)
             except Exception:
                 try:
@@ -362,15 +834,63 @@ def aplicar_actualizacion_zip(zip_bytes: bytes) -> dict[str, Any]:
     }
 
 
+def _activar_watchdog_salida(exit_code: int, timeout_sec: float = 6.5) -> None:
+    """Respaldo acotado en caso de que el bucle HTTP quede bloqueado tras should_exit."""
+    def _watch() -> None:
+        threading.Event().wait(timeout_sec)
+        os._exit(exit_code)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+async def _solicitar_salida_servidor_limpia(
+    exit_code: int,
+    cerrar_edge: bool = True,
+) -> None:
+    global _exit_code_override
+    # Esperar brevemente si hay una captura Edge en curso (máx. 2.5s)
+    if _EDGE_FILL_LOCK.locked():
+        try:
+            await asyncio.wait_for(_EDGE_FILL_LOCK.acquire(), timeout=2.5)
+            _EDGE_FILL_LOCK.release()
+        except TimeoutError:
+            pass
+
+    if cerrar_edge:
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(llenar_sinba.cerrar_edge_sinba),
+                timeout=CDP_SHUTDOWN_TIMEOUT,
+            )
+        except Exception:
+            pass
+
+    # Persistir estado limpio antes de terminar
+    try:
+        async with _SESSION_LOCK:
+            if SESION_PATH.exists():
+                _guardar_sesion_atomico(_cargar_sesion())
+    except Exception:
+        pass
+
+    _exit_code_override = exit_code
+    if _server_ref is not None:
+        _server_ref.should_exit = True
+        _activar_watchdog_salida(exit_code, timeout_sec=6.0)
+    else:
+        os._exit(exit_code)
+
+
 async def _programar_reinicio_servidor(delay_sec: float = 0.8) -> None:
     await asyncio.sleep(delay_sec)
     if os.environ.get("SINBA_SUPERVISOR") == "1":
-        os._exit(RESTART_EXIT_CODE)
+        await _solicitar_salida_servidor_limpia(RESTART_EXIT_CODE, cerrar_edge=False)
+        return
 
-    # Reinicio autónomo si no fue lanzado bajo el bucle de Iniciar_SINBA.bat
+    # Reinicio autónomo si no fue lanzado bajo el lanzador supervisado
     helper_code = (
-        "import os, subprocess, sys, time; "
-        "time.sleep(1.3); "
+        "import subprocess, sys, time; "
+        "time.sleep(1.5); "
         f"subprocess.Popen([sys.executable, {str(BASE_DIR / 'app.py')!r}], cwd={str(BASE_DIR)!r})"
     )
     creation_flags = 0
@@ -384,7 +904,7 @@ async def _programar_reinicio_servidor(delay_sec: float = 0.8) -> None:
         stderr=subprocess.DEVNULL,
         creationflags=creation_flags,
     )
-    os._exit(0)
+    await _solicitar_salida_servidor_limpia(0, cerrar_edge=False)
 
 
 @app.get("/api/system/version")
@@ -414,6 +934,12 @@ async def api_system_version(force: bool = False):
     if not configurada or (not cfg.get("verificar_al_iniciar", True) and not force):
         return respuesta
 
+    es_segura, motivo_ssrf = await asyncio.to_thread(_validar_url_externa_sin_ssrf, version_url)
+    if not es_segura:
+        respuesta["estado_check"] = "sin_conexion"
+        respuesta["error_check"] = motivo_ssrf
+        return respuesta
+
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_sec)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
@@ -432,7 +958,7 @@ async def api_system_version(force: bool = False):
         respuesta["version_remota"] = ver_rem
         respuesta["fecha_remota"] = str(remoto.get("fecha") or "").strip()
         respuesta["notas_remota"] = str(remoto.get("notas") or "").strip()
-        if remoto.get("zip_url"):
+        if remoto.get("zip_url") and _es_url_configurada(str(remoto["zip_url"])):
             respuesta["zip_url"] = str(remoto["zip_url"]).strip()
 
         if _es_version_mayor(ver_rem, local_info["version"]):
@@ -457,21 +983,28 @@ async def api_system_update(
     origen = ""
 
     if file is not None and file.filename:
-        if not file.filename.lower().endswith(".zip"):
+        nombre_zip = Path(file.filename.replace("\\", "/")).name
+        if not nombre_zip.lower().endswith(".zip") or "\x00" in nombre_zip:
             raise HTTPException(status_code=400, detail="Solo se permiten paquetes de actualización en formato .zip.")
-        zip_bytes = await file.read()
+        zip_bytes = await file.read(MAX_ZIP_BYTES + 1)
         if not zip_bytes:
-            raise HTTPException(status_code=400, detail="El archivo .zip subido está vacío.")
-        origen = f"zip_manual ({file.filename})"
+            raise HTTPException(status_code=400, detail="El archivo .zip cargado está vacío.")
+        if len(zip_bytes) > MAX_ZIP_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"El paquete .zip excede el tamaño máximo permitido ({MAX_ZIP_BYTES // (1024 * 1024)} MB).",
+            )
+        origen = f"zip_manual ({nombre_zip})"
     else:
         cfg = _leer_config_actualizacion()
         url_descarga = (zip_url or str(cfg.get("zip_url") or "")).strip()
-        if not _es_url_configurada(url_descarga):
+        es_segura, motivo = await asyncio.to_thread(_validar_url_externa_sin_ssrf, url_descarga)
+        if not es_segura:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "No hay una URL de GitHub válida configurada en config_actualizacion.json. "
-                    "Configura 'zip_url' o utiliza la opción 'Cargar .zip manual'."
+                    f"URL de actualización no válida o bloqueada por seguridad ({motivo}). "
+                    "Verifique config_actualizacion.json o utilice 'Cargar paquete .zip'."
                 ),
             )
         try:
@@ -479,12 +1012,21 @@ async def api_system_update(
             async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
                 async with session.get(url_descarga) as resp:
                     if resp.status != 200:
-                        raise RuntimeError(f"HTTP {resp.status} al descargar {url_descarga}")
-                    zip_bytes = await resp.read()
+                        raise RuntimeError(f"HTTP {resp.status} al descargar el paquete.")
+                    chunks: list[bytes] = []
+                    total_leido = 0
+                    async for chunk in resp.content.iter_chunked(65536):
+                        total_leido += len(chunk)
+                        if total_leido > MAX_ZIP_BYTES:
+                            raise ValueError("El paquete remoto excede el límite máximo permitido (50 MB).")
+                        chunks.append(chunk)
+                    zip_bytes = b"".join(chunks)
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=502,
-                detail=f"No se pudo descargar la actualización desde GitHub ({exc}). Puedes usar 'Cargar .zip manual'.",
+                detail=f"No se pudo descargar la actualización desde el repositorio remoto ({exc}). Puede utilizar 'Cargar paquete .zip'.",
             ) from exc
         origen = url_descarga
 
@@ -506,7 +1048,7 @@ async def api_system_update(
         "mensaje": (
             f"Actualización aplicada ({resultado['total_archivos']} archivo(s): "
             f"v{resultado['version_anterior']} → v{resultado['version_nueva']}). "
-            + ("Reiniciando servidor..." if reiniciar else "Reinicio omitido.")
+            + ("Reiniciando servicio local..." if reiniciar else "Reinicio omitido.")
         ),
     }
 
@@ -514,34 +1056,41 @@ async def api_system_update(
 async def _programar_apagado_completo(
     cerrar_edge: bool = True,
     detener_servidor: bool = True,
-    delay_sec: float = 0.35,
+    delay_sec: float = 0.4,
 ) -> None:
     await asyncio.sleep(delay_sec)
-    if cerrar_edge:
-        try:
-            await asyncio.to_thread(llenar_sinba.cerrar_edge_sinba)
-        except Exception:
-            pass
     if detener_servidor:
         exit_code = SHUTDOWN_EXIT_CODE if os.environ.get("SINBA_SUPERVISOR") == "1" else 0
-        os._exit(exit_code)
+        await _solicitar_salida_servidor_limpia(exit_code, cerrar_edge=cerrar_edge)
+    elif cerrar_edge:
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(llenar_sinba.cerrar_edge_sinba),
+                timeout=CDP_SHUTDOWN_TIMEOUT,
+            )
+        except Exception:
+            pass
 
 
 @app.post("/api/system/shutdown")
 async def api_system_shutdown(req: ShutdownRequest | None = Body(default=None)):
+    global _shutdown_in_progress
     cfg = req or ShutdownRequest()
-    asyncio.create_task(
-        _programar_apagado_completo(
-            cerrar_edge=cfg.cerrar_edge,
-            detener_servidor=cfg.detener_servidor,
-            delay_sec=0.35,
-        )
-    )
+    async with _SHUTDOWN_LOCK:
+        if not _shutdown_in_progress:
+            _shutdown_in_progress = True
+            asyncio.create_task(
+                _programar_apagado_completo(
+                    cerrar_edge=cfg.cerrar_edge,
+                    detener_servidor=cfg.detener_servidor,
+                    delay_sec=0.4,
+                )
+            )
     return {
         "ok": True,
         "cerrando_edge": bool(cfg.cerrar_edge),
         "deteniendo_servidor": bool(cfg.detener_servidor),
-        "mensaje": "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo Captura SINBA...",
+        "mensaje": "Finalizando sesión: cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local.",
     }
 
 
@@ -556,7 +1105,7 @@ async def api_clear_session():
     async with _SESSION_LOCK:
         actual = _cargar_sesion()
         vacio = _sesion_vacia(actual.get("mes_folio"), actual.get("anio_folio"))
-        _guardar_sesion(vacio)
+        _guardar_sesion_atomico(vacio)
         return vacio
 
 
@@ -569,22 +1118,10 @@ async def api_parse_pdf(
     local_filename: str = Form(default=""),
     file: UploadFile | None = File(default=None),
 ):
-    digitos = "".join(c for c in (folio_inicial or "").strip() if c.isdigit())
-    if not digitos or int(digitos) <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Debes capturar obligatoriamente el folio consecutivo inicial de Estadística (número mayor a 0) antes de procesar el PDF.",
-        )
-    consec_inicial = int(digitos)
-
-    mm_param = (mes_folio or "").strip()
-    aa_param = (anio_folio or "").strip()
-    mm_norm = pdf_parser.normalizar_mes_folio(mm_param) if mm_param else ""
-    aa_norm = pdf_parser.normalizar_anio_folio(aa_param) if aa_param else ""
-    if mm_param and not mm_norm:
-        raise HTTPException(status_code=400, detail="El mes de folio (MM) debe estar entre 01 y 12.")
-    if aa_param and not aa_norm:
-        raise HTTPException(status_code=400, detail="El año de folio (AA) debe ser un valor numérico de 2 dígitos (ej. 26).")
+    consec_inicial = _validar_folio_inicial_estricto(folio_inicial, obligatorio=True)
+    assert consec_inicial is not None
+    mm_norm = _validar_mes_folio_estricto(mes_folio, permitir_vacio=True)
+    aa_norm = _validar_anio_folio_estricto(anio_folio, permitir_vacio=True)
 
     if not mm_norm or not aa_norm:
         async with _SESSION_LOCK:
@@ -595,58 +1132,48 @@ async def api_parse_pdf(
             aa_norm = ses_prev.get("anio_folio", "")
 
     if file is not None and file.filename:
-        if not file.filename.lower().endswith(".pdf"):
-            raise HTTPException(status_code=400, detail="Solo se permiten archivos PDF (.pdf).")
-        contenido = await file.read()
+        nombre_pdf = _validar_nombre_archivo_pdf_subido(file.filename)
+        contenido = await file.read(MAX_PDF_BYTES + 1)
         if not contenido:
-            raise HTTPException(status_code=400, detail="El archivo PDF está vacío.")
-        try:
-            sesion = await asyncio.to_thread(
-                pdf_parser.extraer_pdf_hojas_urgencias,
-                contenido,
-                consec_inicial,
-                file.filename,
-                mm_norm,
-                aa_norm,
+            raise HTTPException(status_code=400, detail="El archivo PDF seleccionado está vacío.")
+        if len(contenido) > MAX_PDF_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"El archivo PDF excede el límite permitido de {MAX_PDF_BYTES // (1024 * 1024)} MB.",
             )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Error al procesar PDF: {exc}") from exc
+        if not contenido.startswith(PDF_MAGIC):
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo cargado no corresponde a un documento PDF válido (%PDF-).",
+            )
+        pdf_bytes = contenido
+        origen_nombre = nombre_pdf
     elif local_filename.strip():
-        candidato = (BASE_DIR / Path(local_filename).name).resolve()
-        if candidato.parent != BASE_DIR or not candidato.exists() or candidato.suffix.lower() != ".pdf":
-            raise HTTPException(status_code=404, detail=f"No se encontró el PDF local '{local_filename}'.")
-        try:
-            sesion = await asyncio.to_thread(
-                pdf_parser.extraer_pdf_hojas_urgencias,
-                candidato,
-                consec_inicial,
-                candidato.name,
-                mm_norm,
-                aa_norm,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Error al procesar PDF: {exc}") from exc
+        pdf_bytes, origen_nombre = _validar_y_leer_pdf_local(local_filename)
     else:
-        raise HTTPException(status_code=400, detail="Selecciona o arrastra un archivo PDF de Hoja Diaria.")
+        raise HTTPException(status_code=400, detail="Seleccione o arrastre un archivo PDF de Hoja Diaria.")
+
+    try:
+        sesion = await asyncio.to_thread(
+            pdf_parser.extraer_pdf_hojas_urgencias,
+            pdf_bytes,
+            consec_inicial,
+            origen_nombre,
+            mm_norm,
+            aa_norm,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Error al procesar el archivo PDF: {exc}") from exc
 
     async with _SESSION_LOCK:
-        _guardar_sesion(sesion)
+        _guardar_sesion_atomico(sesion)
     return sesion
 
 
 @app.post("/api/session/resequence")
 async def api_resequence(req: ResequenceRequest):
-    if req.folio_inicial is not None and req.folio_inicial <= 0:
-        raise HTTPException(status_code=400, detail="El consecutivo inicial debe ser mayor a 0.")
-
-    mm_param = (req.mes_folio or "").strip() if req.mes_folio is not None else ""
-    aa_param = (req.anio_folio or "").strip() if req.anio_folio is not None else ""
-    mm_norm = pdf_parser.normalizar_mes_folio(mm_param) if mm_param else ""
-    aa_norm = pdf_parser.normalizar_anio_folio(aa_param) if aa_param else ""
-    if mm_param and not mm_norm:
-        raise HTTPException(status_code=400, detail="El mes de folio (MM) debe estar entre 01 y 12.")
-    if aa_param and not aa_norm:
-        raise HTTPException(status_code=400, detail="El año de folio (AA) debe ser un valor numérico de 2 dígitos (ej. 26).")
+    mm_norm = _validar_mes_folio_estricto(req.mes_folio, permitir_vacio=True)
+    aa_norm = _validar_anio_folio_estricto(req.anio_folio, permitir_vacio=True)
 
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
@@ -661,7 +1188,7 @@ async def api_resequence(req: ResequenceRequest):
             if mm_norm or aa_norm:
                 if req.folio_inicial is not None and req.desde_indice == 0:
                     sesion["consecutivo_inicial"] = req.folio_inicial
-                _guardar_sesion(sesion)
+                _guardar_sesion_atomico(sesion)
                 return sesion
             raise HTTPException(status_code=400, detail="No hay expedientes cargados en la sesión.")
 
@@ -676,7 +1203,13 @@ async def api_resequence(req: ResequenceRequest):
             if ya_llenado and not req.incluir_llenados:
                 continue
             if req.folio_inicial is not None:
-                reg["consecutivo"] = req.folio_inicial + offset_consec
+                nuevo_consec = req.folio_inicial + offset_consec
+                if nuevo_consec > MAX_FOLIO:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"La secuencia de folios excede el máximo permitido ({MAX_FOLIO}).",
+                    )
+                reg["consecutivo"] = nuevo_consec
                 offset_consec += 1
             if mm_activo:
                 reg["mes_folio"] = mm_activo
@@ -687,93 +1220,69 @@ async def api_resequence(req: ResequenceRequest):
             sesion["consecutivo_inicial"] = req.folio_inicial
 
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(registros)
-        _guardar_sesion(sesion)
+        _guardar_sesion_atomico(sesion)
         return sesion
 
 
 @app.patch("/api/patients/{patient_id}")
-async def api_update_patient(patient_id: str, payload: dict[str, Any]):
+async def api_update_patient(patient_id: str, payload: PatientPatch):
+    pid = _validar_patient_id(patient_id)
+    datos = payload.model_dump(exclude_unset=True)
+
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
-        idx, reg = _buscar_registro(sesion, patient_id)
+        idx, reg = _buscar_registro(sesion, pid)
 
-        campos_simples = {
-            "consecutivo",
-            "mes_folio",
-            "anio_folio",
-            "paciente",
-            "curp_paciente",
-            "fecha_nacimiento",
-            "entidad_nacimiento",
-            "edad",
-            "sexo",
-            "derechohabiencia",
-            "lgbt",
-            "medico",
-            "curp_medico",
-            "fecha_ingreso",
-            "hora_ingreso",
-            "fecha_alta",
-            "hora_alta",
-            "tipo_urgencia",
-            "motivo_atencion",
-            "tipo_cama",
-            "mujer_edad_fertil",
-            "semanas_gestacion",
-            "traslado_transitorio",
-            "atencion_prehospitalaria",
-            "alta_por",
-            "indigena",
-            "afromexicano",
-            "cie10",
-            "descripcion_cie",
-            "causa_externa_pdf",
-            "hoja_violencia_lesion",
-            "estado",
-        }
-
-        for k, v in payload.items():
-            if k in campos_simples:
-                if k == "estado":
-                    reg["estado"] = str(v)
-                    reg["_estado_manual"] = True
-                    if reg["estado"] != "Requiere revisión manual":
-                        reg["pausado_en_paciente"] = False
-                elif k == "sexo":
-                    reg["sexo"] = str(v or "").strip()
-                    reg["sexo_pdf"] = str(v or "").strip()
-                elif k in ("fecha_alta", "hora_alta"):
-                    reg[k] = str(v or "").strip()
-                    reg["alta_calculada_auto"] = False
-                elif k == "consecutivo":
-                    dig = "".join(c for c in str(v or "") if c.isdigit())
-                    reg["consecutivo"] = int(dig) if dig else 0
-                elif k == "mes_folio":
-                    mm_v = pdf_parser.normalizar_mes_folio(v)
-                    if mm_v:
-                        reg["mes_folio"] = mm_v
-                elif k == "anio_folio":
-                    aa_v = pdf_parser.normalizar_anio_folio(v)
-                    if aa_v:
-                        reg["anio_folio"] = aa_v
-                else:
-                    reg[k] = v
-
-        # Domicilio editable
-        if isinstance(payload.get("domicilio"), dict):
-            dom_actual = reg.get("domicilio") if isinstance(reg.get("domicilio"), dict) else {}
-            dom_actual.update(payload["domicilio"])
-            reg["domicilio"] = dom_actual
-
-        # Campos opcionales de causa externa
-        if isinstance(payload.get("causa_externa"), dict):
-            ce_actual = reg.get("causa_externa") if isinstance(reg.get("causa_externa"), dict) else {}
-            ce_actual.update(payload["causa_externa"])
-            reg["causa_externa"] = ce_actual
+        for k, v in datos.items():
+            if k == "domicilio" and isinstance(v, dict):
+                dom_actual = reg.get("domicilio") if isinstance(reg.get("domicilio"), dict) else {}
+                dom_actual.update(v)
+                reg["domicilio"] = dom_actual
+            elif k == "causa_externa" and isinstance(v, dict):
+                ce_actual = reg.get("causa_externa") if isinstance(reg.get("causa_externa"), dict) else {}
+                ce_actual.update(v)
+                reg["causa_externa"] = ce_actual
+            elif k == "estado":
+                est_limpio = _sanitizar_texto(v, max_len=40)
+                if est_limpio not in ESTADOS_PERMITIDOS:
+                    raise HTTPException(status_code=400, detail=f"Estado de expediente no permitido: '{est_limpio}'.")
+                reg["estado"] = est_limpio
+                reg["_estado_manual"] = True
+                if reg["estado"] != "Requiere revisión manual":
+                    reg["pausado_en_paciente"] = False
+            elif k == "sexo":
+                sx = _sanitizar_texto(v, max_len=50)
+                reg["sexo"] = sx
+                reg["sexo_pdf"] = sx
+            elif k in ("fecha_alta", "hora_alta"):
+                reg[k] = _sanitizar_texto(v, max_len=20)
+                reg["alta_calculada_auto"] = False
+            elif k == "consecutivo":
+                reg["consecutivo"] = _validar_folio_inicial_estricto(v, obligatorio=True)
+            elif k == "mes_folio":
+                mm_v = _validar_mes_folio_estricto(v, permitir_vacio=False)
+                reg["mes_folio"] = mm_v
+            elif k == "anio_folio":
+                aa_v = _validar_anio_folio_estricto(v, permitir_vacio=False)
+                reg["anio_folio"] = aa_v
+            elif k == "semanas_gestacion":
+                sem_txt = _sanitizar_texto(v, max_len=4)
+                if sem_txt and not re.fullmatch(r"\d{1,2}", sem_txt):
+                    raise HTTPException(status_code=400, detail="Las semanas de gestación deben ser numéricas (1 a 45).")
+                if sem_txt and not (1 <= int(sem_txt) <= 45):
+                    raise HTTPException(status_code=400, detail="Las semanas de gestación deben estar entre 1 y 45.")
+                reg["semanas_gestacion"] = sem_txt
+            elif k == "hoja_violencia_lesion":
+                hv = _sanitizar_texto(v, max_len=10).upper()
+                if hv not in {"SI", "NO", ""}:
+                    raise HTTPException(status_code=400, detail="Hoja de violencia/lesión solo acepta SI o NO.")
+                reg["hoja_violencia_lesion"] = hv or "NO"
+            else:
+                reg[k] = _sanitizar_texto(v, max_len=350)
 
         sesion["registros"][idx] = reg
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(sesion["registros"])
-        _guardar_sesion(sesion)
+        _guardar_sesion_atomico(sesion)
         return {
             "patient": sesion["registros"][idx],
             "registros": sesion["registros"],
@@ -782,19 +1291,20 @@ async def api_update_patient(patient_id: str, payload: dict[str, Any]):
 
 @app.post("/api/patients/{patient_id}/audit")
 async def api_audit_patient(patient_id: str, req: AuditRequest):
+    pid = _validar_patient_id(patient_id)
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
-        _, reg = _buscar_registro(sesion, patient_id)
+        _, reg = _buscar_registro(sesion, pid)
         copia_reg = dict(reg)
 
     auditoria = await ollama_service.auditar_expediente_ollama(copia_reg, modelo=req.model)
 
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
-        idx, reg = _buscar_registro(sesion, patient_id)
+        idx, reg = _buscar_registro(sesion, pid)
         reg["auditoria_ia"] = auditoria
         sesion["registros"][idx] = reg
-        _guardar_sesion(sesion)
+        _guardar_sesion_atomico(sesion)
         return {"auditoria": auditoria, "patient": reg}
 
 
@@ -806,13 +1316,13 @@ async def api_audit_all(req: AuditRequest):
         copias = {r["id"]: dict(r) for r in sesion.get("registros", [])}
 
     if not ids:
-        raise HTTPException(status_code=400, detail="No hay expedientes cargados para auditar.")
+        raise HTTPException(status_code=400, detail="No hay expedientes cargados para validar.")
 
     estado_ollama = await ollama_service.obtener_estado_ollama()
     if not estado_ollama["conectado"]:
         raise HTTPException(
             status_code=503,
-            detail="Ollama local no responde en http://localhost:11434.",
+            detail="El servicio local de Ollama no está disponible en http://127.0.0.1:11434.",
         )
 
     auditados = 0
@@ -829,7 +1339,7 @@ async def api_audit_all(req: AuditRequest):
                 idx, reg = _buscar_registro(sesion, pid)
                 reg["auditoria_ia"] = aud
                 sesion["registros"][idx] = reg
-                _guardar_sesion(sesion)
+                _guardar_sesion_atomico(sesion)
             except HTTPException:
                 pass
 
@@ -844,33 +1354,56 @@ async def api_audit_all(req: AuditRequest):
 
 
 async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str, Any]:
+    pid = _validar_patient_id(patient_id)
+    if _shutdown_in_progress:
+        raise HTTPException(status_code=503, detail="El servicio está finalizando la sesión.")
+
+    if _EDGE_FILL_LOCK.locked():
+        raise HTTPException(
+            status_code=409,
+            detail="Ya hay una captura en progreso en Microsoft Edge. Espere a que concluya antes de iniciar otra.",
+        )
+
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
-        _, reg = _buscar_registro(sesion, patient_id)
+        _, reg = _buscar_registro(sesion, pid)
         copia_reg = dict(reg)
 
-    if not copia_reg.get("folio") or len(str(copia_reg["folio"])) != 8:
+    folio_str = str(copia_reg.get("folio") or "").strip()
+    if not re.fullmatch(r"\d{8}", folio_str):
         raise HTTPException(
             status_code=400,
-            detail="El folio de Estadística debe tener exactamente 8 dígitos antes de llenar en Edge.",
+            detail="El folio de Estadística debe tener exactamente 8 dígitos numéricos antes de iniciar la captura en SINBA.",
         )
 
-    try:
-        resultado = await asyncio.to_thread(
-            llenar_sinba.llenar_expediente_en_edge,
-            copia_reg,
-            llenar_sinba.CDP_URL,
-            req.forzar_profesional,
-            req.incluir_paciente,
-            req.reanudar_desde_paciente,
-            True,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async with _EDGE_FILL_LOCK:
+        try:
+            resultado = await _run_cdp_with_timeout(
+                llenar_sinba.llenar_expediente_en_edge,
+                copia_reg,
+                llenar_sinba.CDP_URL,
+                req.forzar_profesional,
+                req.incluir_paciente,
+                req.reanudar_desde_paciente,
+                True,
+                timeout_sec=CDP_FILL_TIMEOUT,
+            )
+        except HTTPException:
+            raise
+        except RuntimeError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            if "no se pudo conectar" in low or "puerto" in low or "cdp" in low:
+                raise HTTPException(status_code=503, detail=msg) from exc
+            if "pestaña" in low and "sinba" in low:
+                raise HTTPException(status_code=409, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
-        idx, reg = _buscar_registro(sesion, patient_id)
+        idx, reg = _buscar_registro(sesion, pid)
         if resultado.get("pausado_en_paciente"):
             reg["estado"] = "Requiere revisión manual"
             reg["_estado_manual"] = False
@@ -886,7 +1419,7 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             reg["campos_faltantes_paciente"] = []
             reg["ultimo_llenado"] = resultado
         sesion["registros"][idx] = reg
-        _guardar_sesion(sesion)
+        _guardar_sesion_atomico(sesion)
         return {
             "ok": bool(resultado.get("ok")),
             "pausado_en_paciente": bool(resultado.get("pausado_en_paciente")),
@@ -915,14 +1448,15 @@ async def api_resume_patient(patient_id: str, req: FillRequest):
 async def api_ollama_chat(req: ChatRequest):
     registro_activo = None
     if req.patient_id:
+        pid = _validar_patient_id(req.patient_id)
         async with _SESSION_LOCK:
             sesion = _cargar_sesion()
             for r in sesion.get("registros", []):
-                if r.get("id") == req.patient_id:
+                if r.get("id") == pid:
                     registro_activo = dict(r)
                     break
 
-    mensajes = [{"role": m.role, "content": m.content} for m in req.messages]
+    mensajes = [{"role": m.role, "content": _sanitizar_texto(m.content, max_len=4000)} for m in req.messages]
     res = await ollama_service.chat_con_ollama(
         mensajes=mensajes,
         registro_activo=registro_activo,
@@ -940,5 +1474,13 @@ if __name__ == "__main__":
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
     port = int(os.environ.get("SINBA_PORT", "8000"))
-    print(f"\n  SINBA Urgencias · Captura PDF activo en: http://127.0.0.1:{port}\n", flush=True)
-    uvicorn.run(app, host="127.0.0.1", port=port, reload=False)
+    print(
+        f"\n  Sistema de Asistencia para Captura SINBA v{_leer_version_local()['version']} activo en: http://127.0.0.1:{port}\n",
+        flush=True,
+    )
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, reload=False, lifespan="on")
+    server = uvicorn.Server(config)
+    _server_ref = server
+    server.run()
+    if _exit_code_override is not None:
+        sys.exit(_exit_code_override)
