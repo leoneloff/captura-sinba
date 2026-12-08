@@ -1,0 +1,26 @@
+# Perfiles locales de navegador y respaldos
+edge_perfil_sinba/
+respaldo_en_caso_de_errores/
+
+# Python, caches y logs locales
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.log
+
+# Datos clínicos, sesiones y archivos locales sensibles
+sesion_actual.json
+expediente_actual.json
+expediente_*.json
+lote_listo.json
+*.pdf
+/*.jpg
+/*.jpeg
+/*.png
+
+# Archivos temporales y copias de respaldo
+*.bak
+*.bak*.py
+*.tmp

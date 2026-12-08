@@ -587,9 +587,39 @@ code, .mono {
 
 .loader-grid {
   display: grid;
-  grid-template-columns: 235px minmax(240px, 1fr) 245px;
+  grid-template-columns: minmax(295px, 340px) minmax(220px, 1fr) 235px;
   gap: 12px;
   align-items: start;
+}
+
+.folio-period-row {
+  display: grid;
+  grid-template-columns: 1fr 84px;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.folio-period-row select,
+.folio-period-row input {
+  padding: 6px 8px;
+  font-size: 12.5px;
+}
+
+.folio-anio-col input {
+  text-align: center;
+  font-weight: 700;
+  color: var(--cyan);
+}
+
+.folio-consec-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.folio-consec-row input {
+  flex: 1;
+  min-width: 0;
 }
 
 .field-group {
@@ -822,6 +852,27 @@ input[readonly] {
 }
 .btn-danger-ghost:hover:not(:disabled) {
   background: var(--rose-dim);
+}
+
+.btn-danger-exit {
+  background: var(--rose-dim);
+  border-color: var(--btn-danger-border);
+  color: var(--btn-danger-fg);
+  font-weight: 700;
+}
+.btn-danger-exit:hover:not(:disabled) {
+  background: var(--rose);
+  border-color: var(--rose);
+  color: #ffffff;
+}
+
+.btn-danger-solid {
+  background: linear-gradient(135deg, #be123c, #e11d48);
+  color: #ffffff;
+  font-weight: 700;
+}
+.btn-danger-solid:hover:not(:disabled) {
+  filter: brightness(1.08);
 }
 
 /* BADGES & CHIPS */
@@ -1648,6 +1699,142 @@ input[readonly] {
   width: min(560px, 95vw);
 }
 
+.modal-box-xs {
+  width: min(440px, 94vw);
+}
+
+.modal-box-terms {
+  width: min(760px, 95vw);
+}
+
+.modal-footer {
+  padding: 13px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.terms-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.terms-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 11px 13px;
+}
+
+.terms-card h3 {
+  margin: 0 0 5px;
+  font-size: 13px;
+  color: var(--cyan);
+}
+
+.terms-card p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.terms-doc-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.terms-doc-details summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.terms-raw-pre {
+  max-height: 220px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.terms-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  flex: 1;
+  min-width: 240px;
+}
+
+.terms-check-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--cyan);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.exit-confirm-msg {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.exit-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* INSTITUTIONAL FOOTER */
+.app-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.footer-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.footer-link-btn {
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  color: var(--cyan);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.footer-link-btn:hover {
+  color: var(--cyan-strong);
+}
+
 .modal-body {
   padding: 16px 18px;
   overflow-y: auto;
@@ -1774,7 +1961,7 @@ input[readonly] {
 }
 
 @media (max-width: 680px) {
-  .editor-grid, .ce-rule-fields, .update-info-grid {
+  .editor-grid, .ce-rule-fields, .update-info-grid, .terms-grid {
     grid-template-columns: 1fr;
   }
   .span-2, .span-3, .section-divider {

@@ -349,11 +349,58 @@ def extraer_mes_anio_de_fecha(fecha_str: str) -> tuple[str, str]:
     return "", ""
 
 
-def calcular_folio_estadistica(fecha_ingreso: str, consecutivo: int | str) -> str:
+def normalizar_mes_folio(mes: Any) -> str:
+    dig = "".join(c for c in str(mes or "").strip() if c.isdigit())
+    if not dig:
+        return ""
+    num = int(dig)
+    if 1 <= num <= 12:
+        return f"{num:02d}"
+    return ""
+
+
+def normalizar_anio_folio(anio: Any) -> str:
+    dig = "".join(c for c in str(anio or "").strip() if c.isdigit())
+    if not dig:
+        return ""
+    if len(dig) >= 4:
+        return dig[-2:]
+    return dig[-2:].zfill(2)
+
+
+def resolver_mes_anio_folio(
+    mes_folio: Any = None,
+    anio_folio: Any = None,
+    fecha_ingreso: str = "",
+) -> tuple[str, str]:
+    mm = normalizar_mes_folio(mes_folio)
+    aa = normalizar_anio_folio(anio_folio)
+    if not mm or not aa:
+        f_mm, f_aa = extraer_mes_anio_de_fecha(fecha_ingreso)
+        if not mm and f_mm:
+            mm = f_mm
+        if not aa and f_aa:
+            aa = f_aa
+    if not mm or not aa:
+        ahora = datetime.now()
+        if not mm:
+            mm = f"{ahora.month:02d}"
+        if not aa:
+            aa = f"{ahora.year % 100:02d}"
+    return mm, aa
+
+
+def calcular_folio_estadistica(
+    fecha_ingreso: str,
+    consecutivo: int | str,
+    mes_folio: str | int | None = None,
+    anio_folio: str | int | None = None,
+) -> str:
     """
     Calcula el folio de 8 dígitos para Estadística:
-    MM + AA (de fecha_ingreso) + 0 + consecutivo.zfill(3)
-    (Si consecutivo >= 1000, usa los 4 dígitos para mantener longitud de 8).
+    {MM}{AA}0{consecutivo.zfill(3)} usando Mes (MM) y Año (AA) seleccionados
+    (o fecha_ingreso / fecha actual como respaldo).
+    Si consecutivo >= 1000, usa los 4 dígitos para mantener longitud de 8.
     NUNCA utiliza el folio impreso dentro del PDF.
     """
     digitos = "".join(c for c in str(consecutivo or "").strip() if c.isdigit())
@@ -363,11 +410,7 @@ def calcular_folio_estadistica(fecha_ingreso: str, consecutivo: int | str) -> st
     if num <= 0:
         return ""
 
-    mm, aa = extraer_mes_anio_de_fecha(fecha_ingreso)
-    if not (mm and aa):
-        ahora = datetime.now()
-        mm = f"{ahora.month:02d}"
-        aa = f"{ahora.year % 100:02d}"
+    mm, aa = resolver_mes_anio_folio(mes_folio, anio_folio, fecha_ingreso)
 
     if num < 1000:
         return f"{mm}{aa}0{str(num).zfill(3)}"
@@ -604,11 +647,17 @@ def evaluar_domicilio(dom: dict[str, Any]) -> tuple[list[str], bool]:
     return faltantes, len(faltantes) == 0
 
 
-def aplicar_reglas_y_validar(registro: dict[str, Any], folios_duplicados: set[str] | None = None) -> dict[str, Any]:
+def aplicar_reglas_y_validar(
+    registro: dict[str, Any],
+    folios_duplicados: set[str] | None = None,
+    mes_folio: str | int | None = None,
+    anio_folio: str | int | None = None,
+) -> dict[str, Any]:
     """
     Normaliza campos demográficos, domicilio y estancia; valida CURP del paciente,
     aplica regla de sexo biológico (prioridad CURP pos. 11), recalcula folio Estadística
-    (ignorando FOLIO del PDF), aplica regla Causa Externa (S/T/U/V) y genera alertas.
+    con la fórmula dinámica {MM}{AA}0{consecutivo} (ignorando FOLIO del PDF),
+    aplica regla Causa Externa (S/T/U/V) y genera alertas.
     """
     reg = dict(registro)
 
@@ -682,11 +731,23 @@ def aplicar_reglas_y_validar(registro: dict[str, Any], folios_duplicados: set[st
     reg["hora_ingreso"] = normalizar_hora_hhmm(reg.get("hora_ingreso", ""))
     reg["hora_alta"] = normalizar_hora_hhmm(reg.get("hora_alta", ""))
 
-    # Folio de Estadística (MM + AA + 0 + consecutivo.zfill(3))
+    # Folio de Estadística ({MM}{AA}0{consecutivo.zfill(3)})
     consec_raw = reg.get("consecutivo")
     consec_digits = "".join(c for c in str(consec_raw or "") if c.isdigit())
     reg["consecutivo"] = int(consec_digits) if consec_digits else 0
-    reg["folio"] = calcular_folio_estadistica(reg.get("fecha_ingreso", ""), reg["consecutivo"])
+    mm_eff, aa_eff = resolver_mes_anio_folio(
+        mes_folio if mes_folio not in (None, "") else reg.get("mes_folio"),
+        anio_folio if anio_folio not in (None, "") else reg.get("anio_folio"),
+        reg.get("fecha_ingreso", ""),
+    )
+    reg["mes_folio"] = mm_eff
+    reg["anio_folio"] = aa_eff
+    reg["folio"] = calcular_folio_estadistica(
+        reg.get("fecha_ingreso", ""),
+        reg["consecutivo"],
+        mes_folio=mm_eff,
+        anio_folio=aa_eff,
+    )
 
     # Regla de Causa Externa (Capítulos S, T, U, V)
     cie10 = reg.get("cie10", "")
@@ -873,14 +934,33 @@ def aplicar_reglas_y_validar(registro: dict[str, Any], folios_duplicados: set[st
     return reg
 
 
-def recalcular_duplicados_y_validar_lote(registros: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def recalcular_duplicados_y_validar_lote(
+    registros: list[dict[str, Any]],
+    mes_folio: str | int | None = None,
+    anio_folio: str | int | None = None,
+) -> list[dict[str, Any]]:
     conteo: dict[str, int] = {}
     for reg in registros:
-        folio = calcular_folio_estadistica(reg.get("fecha_ingreso", ""), reg.get("consecutivo", 0))
+        mm_r = mes_folio if mes_folio not in (None, "") else reg.get("mes_folio")
+        aa_r = anio_folio if anio_folio not in (None, "") else reg.get("anio_folio")
+        folio = calcular_folio_estadistica(
+            reg.get("fecha_ingreso", ""),
+            reg.get("consecutivo", 0),
+            mes_folio=mm_r,
+            anio_folio=aa_r,
+        )
         if folio:
             conteo[folio] = conteo.get(folio, 0) + 1
     duplicados = {f for f, n in conteo.items() if n > 1}
-    return [aplicar_reglas_y_validar(reg, folios_duplicados=duplicados) for reg in registros]
+    return [
+        aplicar_reglas_y_validar(
+            reg,
+            folios_duplicados=duplicados,
+            mes_folio=mes_folio,
+            anio_folio=anio_folio,
+        )
+        for reg in registros
+    ]
 
 
 def extraer_pagina(page: pymupdf.Page, numero_pagina: int, consecutivo: int, archivo_pdf: str) -> dict[str, Any]:
@@ -1090,16 +1170,21 @@ def extraer_pdf_hojas_urgencias(
     fuente: bytes | str | Path,
     consecutivo_inicial: int,
     nombre_archivo: str = "",
+    mes_folio: str | int | None = None,
+    anio_folio: str | int | None = None,
 ) -> dict[str, Any]:
     """
     Extrae todas las páginas de un PDF de 'Hoja Diaria del Servicio de Urgencias'
-    (1 página = 1 registro). Requiere obligatoriamente consecutivo_inicial (> 0)
+    (1 página = 1 registro). Requiere obligatoriamente consecutivo_inicial (> 0),
+    aplica el prefijo dinámico {MM}{AA}0{consecutivo} según mes_folio y anio_folio,
     e ignora por completo el campo FOLIO impreso en el PDF.
     """
     if consecutivo_inicial is None or int(consecutivo_inicial) <= 0:
         raise ValueError("El folio consecutivo inicial de Estadística es obligatorio y debe ser mayor a 0.")
 
     consec_base = int(consecutivo_inicial)
+    mm_norm = normalizar_mes_folio(mes_folio)
+    aa_norm = normalizar_anio_folio(anio_folio)
 
     if isinstance(fuente, (bytes, bytearray)):
         doc = pymupdf.open(stream=fuente, filetype="pdf")
@@ -1121,14 +1206,28 @@ def extraer_pdf_hojas_urgencias(
             page = doc[idx]
             consec_pagina = consec_base + idx
             reg = extraer_pagina(page, idx + 1, consec_pagina, archivo_nombre)
+            if mm_norm:
+                reg["mes_folio"] = mm_norm
+            if aa_norm:
+                reg["anio_folio"] = aa_norm
             registros.append(reg)
     finally:
         doc.close()
 
-    registros_validados = recalcular_duplicados_y_validar_lote(registros)
+    registros_validados = recalcular_duplicados_y_validar_lote(
+        registros,
+        mes_folio=mm_norm or None,
+        anio_folio=aa_norm or None,
+    )
+    mm_sesion, aa_sesion = resolver_mes_anio_folio(
+        mm_norm or (registros_validados[0].get("mes_folio") if registros_validados else None),
+        aa_norm or (registros_validados[0].get("anio_folio") if registros_validados else None),
+    )
     return {
         "archivo_pdf": archivo_nombre,
         "consecutivo_inicial": consec_base,
+        "mes_folio": mm_sesion,
+        "anio_folio": aa_sesion,
         "total_paginas": len(registros_validados),
         "fecha_carga": datetime.now().strftime("%d/%m/%Y %H:%M"),
         "registros": registros_validados,

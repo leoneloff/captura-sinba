@@ -1,23 +1,29 @@
 from __future__ import annotations
 
 from datetime import datetime
+import base64
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
 import unicodedata
+from urllib.parse import urlparse
 import urllib.request
 
 from playwright.sync_api import sync_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
 EXPEDIENTE_PATH = BASE_DIR / "expediente_actual.json"
-EDGE_PROFILE_DIR = BASE_DIR / "edge_perfil_sinba"
-CDP_URL = "http://localhost:9222"
+EDGE_PROFILE_DIR = Path(os.environ.get("SINBA_EDGE_PROFILE_DIR", str(BASE_DIR / "edge_perfil_sinba")))
+CDP_PORT = int(os.environ.get("SINBA_CDP_PORT", "9222"))
+CDP_URL = f"http://localhost:{CDP_PORT}"
 SINBA_URL = "https://sinba.salud.gob.mx/SIS-SEUL/08_Chihuahua"
 
 # Lock global para evitar que dos solicitudes simultáneas manipulen Edge a la vez
@@ -70,8 +76,8 @@ def construir_folio(exp: dict[str, Any], fecha_ing: str = "") -> str:
     if not digitos:
         return ""
 
-    mm = "".join(c for c in str(exp.get("mes") or "") if c.isdigit())
-    aa = "".join(c for c in str(exp.get("anio") or "") if c.isdigit())
+    mm = "".join(c for c in str(exp.get("mes_folio") or exp.get("mes") or "") if c.isdigit())
+    aa = "".join(c for c in str(exp.get("anio_folio") or exp.get("anio") or "") if c.isdigit())
     if mm:
         mm = mm.zfill(2)[-2:]
     if aa:
@@ -176,38 +182,167 @@ def verificar_edge_cdp(cdp_url: str = CDP_URL, timeout: float = 0.8) -> dict[str
         }
 
 
-def abrir_edge_depuracion(url: str = SINBA_URL) -> dict[str, Any]:
-    """Inicia Microsoft Edge con --remote-debugging-port=9222 usando el perfil local edge_perfil_sinba."""
-    estado = verificar_edge_cdp()
-    if estado["conectado"]:
-        return {"ok": True, "mensaje": "Edge ya está activo en el puerto 9222.", "estado": estado}
-
+def localizar_edge_exe() -> str | None:
     candidatos = [
         shutil.which("msedge"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe"),
     ]
-    edge_exe = next((c for c in candidatos if c and Path(c).exists()), None)
+    return next((c for c in candidatos if c and Path(c).exists()), None)
+
+
+def abrir_edge_depuracion(
+    url: str = SINBA_URL,
+    cdp_port: int | None = None,
+    profile_dir: Path = EDGE_PROFILE_DIR,
+) -> dict[str, Any]:
+    """Inicia Microsoft Edge con --remote-debugging-port=9222 usando el perfil local edge_perfil_sinba."""
+    puerto = int(cdp_port or CDP_PORT)
+    cdp_url = f"http://localhost:{puerto}"
+    estado = verificar_edge_cdp(cdp_url=cdp_url)
+    if estado["conectado"]:
+        return {"ok": True, "mensaje": f"Edge ya está activo en el puerto {puerto}.", "estado": estado}
+
+    edge_exe = localizar_edge_exe()
     if not edge_exe:
         return {
             "ok": False,
             "mensaje": "No se encontró msedge.exe en las rutas habituales de Windows.",
         }
 
-    EDGE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    profile_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         edge_exe,
-        "--remote-debugging-port=9222",
-        f"--user-data-dir={EDGE_PROFILE_DIR}",
+        f"--remote-debugging-port={puerto}",
+        f"--user-data-dir={profile_dir}",
         "--no-first-run",
         url,
     ]
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+    )
     return {
         "ok": True,
-        "mensaje": "Microsoft Edge iniciado con --remote-debugging-port=9222. Inicia sesión en SINBA y abre el formulario de captura.",
+        "pid": proc.pid,
+        "mensaje": f"Microsoft Edge iniciado con --remote-debugging-port={puerto}. Inicia sesión en SINBA y abre el formulario de captura.",
         "comando": " ".join(cmd),
+    }
+
+
+def _enviar_cdp_browser_close(cdp_url: str, timeout: float = 1.5) -> bool:
+    """Solicita cierre limpio de Edge vía Chrome DevTools Protocol (Browser.close)."""
+    version_url = f"{cdp_url.rstrip('/')}/json/version".replace("://localhost:", "://127.0.0.1:")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(version_url, timeout=timeout) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        ws_url = str(info.get("webSocketDebuggerUrl") or "").strip()
+        if not ws_url:
+            return False
+
+        parsed = urlparse(ws_url)
+        host = "127.0.0.1" if parsed.hostname in (None, "localhost") else parsed.hostname
+        port = parsed.port or 9222
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+
+        payload = json.dumps({"id": 1, "method": "Browser.close"}).encode("utf-8")
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        length = len(payload)
+        if length < 126:
+            header = struct.pack("!BB", 0x81, 0x80 | length)
+        elif length < 65536:
+            header = struct.pack("!BBH", 0x81, 0x80 | 126, length)
+        else:
+            header = struct.pack("!BBQ", 0x81, 0x80 | 127, length)
+
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(handshake)
+            resp_hdr = sock.recv(1024)
+            if b"101" not in resp_hdr:
+                return False
+            sock.sendall(header + mask + masked)
+            try:
+                sock.recv(512)
+            except OSError:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def cerrar_edge_sinba(
+    cdp_url: str = CDP_URL,
+    profile_dir: Path = EDGE_PROFILE_DIR,
+) -> dict[str, Any]:
+    """
+    Cierra limpiamente únicamente la instancia de Microsoft Edge vinculada a
+    edge_perfil_sinba y/o --remote-debugging-port=9222, sin afectar otras ventanas del usuario.
+    """
+    parsed = urlparse(cdp_url)
+    puerto = parsed.port or CDP_PORT
+    cdp_cerrado = _enviar_cdp_browser_close(cdp_url, timeout=1.5)
+
+    if cdp_cerrado:
+        for _ in range(15):
+            if not verificar_edge_cdp(cdp_url=cdp_url, timeout=0.25)["conectado"]:
+                break
+            time.sleep(0.12)
+
+    pids_terminados: list[int] = []
+    if sys.platform == "win32":
+        profile_name = profile_dir.name
+        port_flag = f"--remote-debugging-port={puerto}"
+        ps_script = (
+            "$procs = Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ $_.CommandLine -and ($_.CommandLine -like '*{profile_name}*' -or $_.CommandLine -like '*{port_flag}*') }}; "
+            "$killed = @(); "
+            "foreach ($p in $procs) { "
+            "  try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; $killed += $p.ProcessId } catch {} "
+            "}; "
+            "$killed | ConvertTo-Json -Compress"
+        )
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=creation_flags,
+            )
+            out = (proc.stdout or "").strip()
+            if out:
+                parsed_pids = json.loads(out)
+                if isinstance(parsed_pids, int):
+                    pids_terminados = [parsed_pids]
+                elif isinstance(parsed_pids, list):
+                    pids_terminados = [int(x) for x in parsed_pids if str(x).isdigit()]
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "cdp_cerrado": cdp_cerrado,
+        "pids_terminados": pids_terminados,
     }
 
 

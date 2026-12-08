@@ -2,6 +2,8 @@ const state = {
   session: {
     archivo_pdf: "",
     consecutivo_inicial: null,
+    mes_folio: "",
+    anio_folio: "26",
     total_paginas: 0,
     fecha_carga: "",
     registros: [],
@@ -61,9 +63,16 @@ const state = {
   busyFillId: null,
   busyAuditId: null,
   updateInfo: null,
+  mesFolio: "",
+  anioFolio: "26",
+  termsLoaded: false,
+  termsMandatoryOpen: false,
 };
 
 const THEME_STORAGE_KEY = "sinba_theme";
+const MES_FOLIO_STORAGE_KEY = "sinba_mes_folio";
+const ANIO_FOLIO_STORAGE_KEY = "sinba_anio_folio";
+const TERMS_STORAGE_KEY = "sinba_terminos_aceptados";
 
 function getCurrentTheme() {
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
@@ -162,29 +171,94 @@ function getPatientById(id) {
   return state.session.registros.find((r) => r.id === id) || null;
 }
 
-function calcularFolioPreview(fechaStr, consecutivo) {
-  const dig = String(consecutivo || "").replace(/\D/g, "");
-  if (!dig || Number(dig) <= 0) return "MMAA0---";
-  let mm = "MM";
-  let aa = "AA";
-  const m = String(fechaStr || "").match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (m) {
-    mm = m[2];
-    aa = m[3].slice(-2);
-  } else {
-    const now = new Date();
-    mm = String(now.getMonth() + 1).padStart(2, "0");
-    aa = String(now.getFullYear()).slice(-2);
-  }
+function getDefaultMesFolio() {
+  return String(new Date().getMonth() + 1).padStart(2, "0");
+}
+
+function getDefaultAnioFolio() {
+  return "26";
+}
+
+function normalizeMesFolio(val) {
+  const dig = String(val ?? "").replace(/\D/g, "");
+  if (!dig) return "";
+  const num = Number(dig);
+  if (num >= 1 && num <= 12) return String(num).padStart(2, "0");
+  return "";
+}
+
+function normalizeAnioFolio(val) {
+  const dig = String(val ?? "").replace(/\D/g, "");
+  if (!dig) return "";
+  return dig.length >= 4 ? dig.slice(-2) : dig.slice(-2).padStart(2, "0");
+}
+
+function getSelectedMesFolio() {
+  const el = $("select-mes-folio");
+  return normalizeMesFolio(el?.value) || state.mesFolio || getDefaultMesFolio();
+}
+
+function getSelectedAnioFolio() {
+  const el = $("input-anio-folio");
+  return normalizeAnioFolio(el?.value) || state.anioFolio || getDefaultAnioFolio();
+}
+
+function saveFolioPeriodToStorage(mm, aa) {
+  try {
+    if (mm) localStorage.setItem(MES_FOLIO_STORAGE_KEY, mm);
+    if (aa) localStorage.setItem(ANIO_FOLIO_STORAGE_KEY, aa);
+  } catch {}
+}
+
+function applyFolioPeriodUI(mm, aa, persist = false) {
+  const mmClean = normalizeMesFolio(mm) || getDefaultMesFolio();
+  const aaClean = normalizeAnioFolio(aa) || getDefaultAnioFolio();
+  state.mesFolio = mmClean;
+  state.anioFolio = aaClean;
+  const selMes = $("select-mes-folio");
+  const inpAnio = $("input-anio-folio");
+  if (selMes) selMes.value = mmClean;
+  if (inpAnio) inpAnio.value = aaClean;
+  if (persist) saveFolioPeriodToStorage(mmClean, aaClean);
+  updateFolioInitialPreview();
+}
+
+function initFolioPeriod() {
+  let savedMes = "";
+  let savedAnio = "";
+  try {
+    savedMes = normalizeMesFolio(localStorage.getItem(MES_FOLIO_STORAGE_KEY));
+    savedAnio = normalizeAnioFolio(localStorage.getItem(ANIO_FOLIO_STORAGE_KEY));
+  } catch {}
+  applyFolioPeriodUI(savedMes || getDefaultMesFolio(), savedAnio || getDefaultAnioFolio(), true);
+}
+
+function calcularFolioPreview(consecutivo, mesFolio = null, anioFolio = null) {
+  const mm = normalizeMesFolio(mesFolio) || getSelectedMesFolio();
+  const aa = normalizeAnioFolio(anioFolio) || getSelectedAnioFolio();
+  const dig = String(consecutivo ?? "").replace(/\D/g, "");
+  if (!dig || Number(dig) <= 0) return `${mm}${aa}0...`;
   const num = Number(dig);
   const cola = num < 1000 ? `0${String(num).padStart(3, "0")}` : String(num).slice(-4).padStart(4, "0");
   return `${mm}${aa}${cola}`;
 }
 
 function updateFolioInitialPreview() {
-  const val = $("input-folio-inicial").value;
-  const firstFecha = state.session.registros[0]?.fecha_ingreso || "";
-  $("folio-preview-val").textContent = calcularFolioPreview(firstFecha, val);
+  const val = $("input-folio-inicial")?.value || "";
+  const mm = getSelectedMesFolio();
+  const aa = getSelectedAnioFolio();
+  const previewEl = $("folio-preview-val");
+  if (previewEl) {
+    previewEl.textContent = calcularFolioPreview(val, mm, aa);
+  }
+  const btnRecalc = $("btn-apply-folio-config");
+  if (btnRecalc) {
+    if ((state.session.registros || []).length > 0) {
+      btnRecalc.classList.remove("hidden");
+    } else {
+      btnRecalc.classList.add("hidden");
+    }
+  }
 }
 
 function populateSelect(selectEl, options, currentVal = "") {
@@ -291,10 +365,23 @@ async function loadSession() {
   try {
     const ses = await apiFetch("/api/session");
     state.session = ses;
+    if (ses.registros && ses.registros.length > 0) {
+      const sesMes = normalizeMesFolio(ses.mes_folio);
+      const sesAnio = normalizeAnioFolio(ses.anio_folio);
+      if (sesMes && sesAnio) {
+        applyFolioPeriodUI(sesMes, sesAnio, true);
+      }
+    } else {
+      const curMes = getSelectedMesFolio();
+      const curAnio = getSelectedAnioFolio();
+      if (ses.mes_folio !== curMes || ses.anio_folio !== curAnio) {
+        syncFolioPeriodToSession(false, true).catch(() => {});
+      }
+    }
     if (ses.consecutivo_inicial && !$("input-folio-inicial").value) {
       $("input-folio-inicial").value = ses.consecutivo_inicial;
-      updateFolioInitialPreview();
     }
+    updateFolioInitialPreview();
     if (ses.registros.length && !getPatientById(state.selectedPatientId)) {
       state.selectedPatientId = ses.registros[0].id;
     }
@@ -314,16 +401,19 @@ function getDuplicateFoliosSet() {
 
 function renderBatchHeader() {
   const regs = state.session.registros || [];
+  const mm = normalizeMesFolio(state.session.mes_folio) || getSelectedMesFolio();
+  const aa = normalizeAnioFolio(state.session.anio_folio) || getSelectedAnioFolio();
   $("batch-filename").textContent = state.session.archivo_pdf || "Sin PDF cargado";
   $("batch-meta").textContent = state.session.archivo_pdf
-    ? `Inicio Estadística: #${state.session.consecutivo_inicial || "—"} · Cargado ${state.session.fecha_carga || ""} · Folio PDF ignorado`
-    : "Carga un PDF para iniciar";
+    ? `Prefijo ${mm}${aa}0... · Inicio Estadística: #${state.session.consecutivo_inicial || "—"} · Cargado ${state.session.fecha_carga || ""} · Folio PDF ignorado`
+    : `Prefijo activo ${mm}${aa}0... · Carga un PDF para iniciar`;
 
   $("kpi-total").textContent = regs.length;
   $("kpi-listos").textContent = regs.filter((r) => r.estado === "Listo").length;
   $("kpi-pendientes").textContent = regs.filter((r) => r.estado === "Pendiente").length;
   $("kpi-manual").textContent = regs.filter((r) => r.estado === "Requiere revisión manual" || r.pausado_en_paciente).length;
   $("kpi-llenados").textContent = regs.filter((r) => r.estado === "Llenado").length;
+  updateFolioInitialPreview();
 }
 
 function renderChatContext() {
@@ -534,12 +624,21 @@ async function handleProcessPdf() {
   const errBox = $("loader-error");
   errBox.classList.add("hidden");
 
+  const mesVal = normalizeMesFolio($("select-mes-folio").value);
+  const anioVal = normalizeAnioFolio($("input-anio-folio").value);
+  if (!mesVal || !anioVal) {
+    errBox.textContent = "Selecciona un Mes (01 a 12) y un Año de 2 dígitos válido (ej. 26 o 25) para construir el folio.";
+    errBox.classList.remove("hidden");
+    return;
+  }
+  applyFolioPeriodUI(mesVal, anioVal, true);
+
   const folioVal = $("input-folio-inicial").value.trim();
   const folioBox = document.querySelector(".folio-required-box");
   if (!folioVal || Number(folioVal) <= 0) {
     folioBox.classList.add("shake");
     errBox.textContent =
-      "Debes capturar obligatoriamente el folio consecutivo inicial de Estadística (por ejemplo: 172) antes de generar los folios.";
+      "Debes capturar obligatoriamente el folio consecutivo inicial de Estadística (por ejemplo: 145) antes de generar los folios.";
     errBox.classList.remove("hidden");
     $("input-folio-inicial").focus();
     setTimeout(() => folioBox.classList.remove("shake"), 1200);
@@ -555,6 +654,8 @@ async function handleProcessPdf() {
 
   const formData = new FormData();
   formData.append("folio_inicial", folioVal);
+  formData.append("mes_folio", mesVal);
+  formData.append("anio_folio", anioVal);
   if (state.selectedFile) {
     formData.append("file", state.selectedFile);
   } else {
@@ -565,14 +666,14 @@ async function handleProcessPdf() {
   btn.disabled = true;
   btn.textContent = "Procesando PDF...";
   try {
-    const ses = await apiFetch("/api/pdf/parse", { method: "POST", body: formData });
+    const ses = await apiFetch("/api/upload", { method: "POST", body: formData });
     state.session = ses;
     state.selectedPatientId = ses.registros[0]?.id || null;
-    updateFolioInitialPreview();
+    applyFolioPeriodUI(ses.mes_folio || mesVal, ses.anio_folio || anioVal, true);
     renderAll();
     showToast(
       `PDF cargado: ${ses.archivo_pdf}`,
-      `${ses.total_paginas} página(s) extraídas desde consecutivo #${ses.consecutivo_inicial}. Folio impreso del PDF ignorado.`,
+      `${ses.total_paginas} página(s) extraídas con prefijo ${ses.mes_folio}${ses.anio_folio}0... desde consecutivo #${ses.consecutivo_inicial}. Folio impreso del PDF ignorado.`,
       "ok"
     );
   } catch (err) {
@@ -599,21 +700,71 @@ async function updatePatientFields(patientId, patch, silent = false) {
   return data.patient;
 }
 
-async function resequenceFrom(folioInicial, desdeIndice = 0) {
+async function resequenceFrom(folioInicial, desdeIndice = 0, mesFolio = null, anioFolio = null) {
+  const mm = normalizeMesFolio(mesFolio) || getSelectedMesFolio();
+  const aa = normalizeAnioFolio(anioFolio) || getSelectedAnioFolio();
+  const payload = {
+    desde_indice: desdeIndice,
+    mes_folio: mm,
+    anio_folio: aa,
+  };
+  if (folioInicial !== null && folioInicial !== undefined && Number(folioInicial) > 0) {
+    payload.folio_inicial = Number(folioInicial);
+  }
   const ses = await apiFetch("/api/session/resequence", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ folio_inicial: Number(folioInicial), desde_indice: desdeIndice }),
+    body: JSON.stringify(payload),
+  });
+  state.session = ses;
+  applyFolioPeriodUI(ses.mes_folio || mm, ses.anio_folio || aa, true);
+  renderAll();
+  const detalle = payload.folio_inicial
+    ? `Prefijo ${mm}${aa}0... y secuencia desde #${payload.folio_inicial} (página ${desdeIndice + 1} en adelante).`
+    : `Prefijo actualizado a ${mm}${aa}0... en los expedientes pendientes de llenado.`;
+  showToast("Folios recalculados", detalle, "ok", [], 3500);
+}
+
+async function syncFolioPeriodToSession(includeFolioInicial = false, silent = false) {
+  const mm = normalizeMesFolio($("select-mes-folio")?.value);
+  const aa = normalizeAnioFolio($("input-anio-folio")?.value);
+  if (!mm || !aa) {
+    if (!silent) {
+      showToast("Mes o Año inválido", "Verifica que Mes sea 01-12 y Año tenga 2 dígitos (ej. 26 o 25).", "warn");
+    }
+    return;
+  }
+  applyFolioPeriodUI(mm, aa, true);
+
+  const folioVal = Number($("input-folio-inicial")?.value || 0);
+  const payload = {
+    desde_indice: 0,
+    mes_folio: mm,
+    anio_folio: aa,
+  };
+  if (includeFolioInicial && folioVal > 0) {
+    payload.folio_inicial = folioVal;
+  }
+
+  const ses = await apiFetch("/api/session/resequence", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
   state.session = ses;
   renderAll();
-  showToast(
-    "Consecutivos recalculados",
-    `Secuencia actualizada desde #${folioInicial} (página ${desdeIndice + 1} en adelante).`,
-    "ok",
-    [],
-    3500
-  );
+  if (!silent && (ses.registros || []).length > 0) {
+    const noLlenados = ses.registros.filter((r) => r.estado !== "Llenado").length;
+    showToast(
+      `Folios recalculados (${mm}${aa}0...)`,
+      includeFolioInicial && folioVal > 0
+        ? `${noLlenados} expediente(s) actualizado(s) desde consecutivo #${folioVal}.`
+        : `${noLlenados} expediente(s) pendiente(s) actualizado(s) al prefijo ${mm}${aa}0...`,
+      "ok",
+      [],
+      3600
+    );
+  }
 }
 
 /* OLLAMA AUDIT */
@@ -1070,9 +1221,190 @@ async function sendChatPrompt(text) {
   }
 }
 
+/* TÉRMINOS DE USO Y SEGURIDAD */
+function isTermsAccepted() {
+  try {
+    return localStorage.getItem(TERMS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+async function ensureTermsContentLoaded() {
+  if (state.termsLoaded) return;
+  try {
+    const data = await apiFetch("/api/terminos");
+    $("terminos-raw-content").textContent = data.contenido || "Documento TERMINOS_Y_CONDICIONES.md no disponible.";
+    state.termsLoaded = true;
+  } catch (err) {
+    $("terminos-raw-content").textContent = `No se pudo cargar TERMINOS_Y_CONDICIONES.md: ${err.message}`;
+  }
+}
+
+function openTermsModal(mandatory = false) {
+  state.termsMandatoryOpen = Boolean(mandatory);
+  ensureTermsContentLoaded();
+
+  const backdrop = $("terminos-backdrop");
+  const btnClose = $("btn-close-terminos");
+  const footerAccept = $("terminos-footer-accept");
+  const footerAccepted = $("terminos-footer-accepted");
+  const chk = $("chk-accept-terminos");
+  const btnAccept = $("btn-accept-terminos");
+
+  if (mandatory) {
+    btnClose.classList.add("hidden");
+    footerAccept.classList.remove("hidden");
+    footerAccepted.classList.add("hidden");
+    chk.checked = false;
+    btnAccept.disabled = true;
+  } else {
+    btnClose.classList.remove("hidden");
+    footerAccept.classList.add("hidden");
+    footerAccepted.classList.remove("hidden");
+  }
+  backdrop.classList.remove("hidden");
+}
+
+function closeTermsModal() {
+  if (state.termsMandatoryOpen && !isTermsAccepted()) return;
+  state.termsMandatoryOpen = false;
+  $("terminos-backdrop").classList.add("hidden");
+}
+
+function checkFirstUseTerms() {
+  if (!isTermsAccepted()) {
+    openTermsModal(true);
+  }
+}
+
+/* SALIDA DE SESIÓN */
+function openExitModal() {
+  $("exit-backdrop").classList.remove("hidden");
+}
+
+function closeExitModal() {
+  $("exit-backdrop").classList.add("hidden");
+}
+
+async function confirmShutdownSession() {
+  const btnConfirm = $("btn-confirm-exit");
+  const btnCancel = $("btn-cancel-exit");
+  btnConfirm.disabled = true;
+  btnCancel.disabled = true;
+
+  closeExitModal();
+  const overlay = $("restart-overlay");
+  $("restart-title").textContent = "Cerrando Captura SINBA...";
+  $("restart-msg").textContent = "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servidor local...";
+  overlay.classList.remove("hidden");
+
+  try {
+    await apiFetch("/api/system/shutdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cerrar_edge: true, detener_servidor: true }),
+    });
+  } catch {
+    // Si el servidor cerró inmediatamente la conexión, continuar con el cierre de pantalla
+  }
+
+  $("restart-title").textContent = "Sesión cerrada correctamente";
+  $("restart-msg").textContent =
+    "Se cerraron la pantalla de captura y la ventana de SINBA. Ya puedes cerrar esta pestaña.";
+  setTimeout(() => {
+    try {
+      window.open("", "_self");
+      window.close();
+    } catch {}
+  }, 450);
+}
+
 /* EVENT WIRING */
 function initEvents() {
   $("input-folio-inicial").addEventListener("input", updateFolioInitialPreview);
+  $("input-folio-inicial").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (state.session.registros || []).length > 0) {
+      e.preventDefault();
+      syncFolioPeriodToSession(true, false).catch((err) => showToast("Error al recalcular", err.message, "err"));
+    }
+  });
+
+  $("select-mes-folio").addEventListener("change", () => {
+    syncFolioPeriodToSession(false, false).catch((err) => showToast("Error al recalcular folios", err.message, "err"));
+  });
+
+  $("input-anio-folio").addEventListener("input", () => {
+    const raw = $("input-anio-folio").value.replace(/\D/g, "");
+    if (raw.length > 2) {
+      $("input-anio-folio").value = raw.slice(-2);
+    }
+    updateFolioInitialPreview();
+  });
+
+  $("input-anio-folio").addEventListener("change", () => {
+    const aa = normalizeAnioFolio($("input-anio-folio").value);
+    if (!aa) {
+      $("input-anio-folio").value = state.anioFolio || getDefaultAnioFolio();
+      updateFolioInitialPreview();
+      return;
+    }
+    $("input-anio-folio").value = aa;
+    syncFolioPeriodToSession(false, false).catch((err) => showToast("Error al recalcular folios", err.message, "err"));
+  });
+
+  $("btn-apply-folio-config").addEventListener("click", () => {
+    const folioVal = Number($("input-folio-inicial").value || 0);
+    syncFolioPeriodToSession(folioVal > 0, false).catch((err) =>
+      showToast("Error al recalcular folios", err.message, "err")
+    );
+  });
+
+  // Términos de uso y seguridad
+  const onOpenTermsClick = () => openTermsModal(!isTermsAccepted());
+  $("btn-open-terminos").addEventListener("click", onOpenTermsClick);
+  const btnTermsTop = $("btn-open-terminos-top");
+  if (btnTermsTop) btnTermsTop.addEventListener("click", onOpenTermsClick);
+  $("btn-close-terminos").addEventListener("click", closeTermsModal);
+  $("btn-ok-terminos").addEventListener("click", closeTermsModal);
+  $("terminos-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("terminos-backdrop")) closeTermsModal();
+  });
+  $("chk-accept-terminos").addEventListener("change", (e) => {
+    $("btn-accept-terminos").disabled = !e.target.checked;
+  });
+  $("btn-accept-terminos").addEventListener("click", () => {
+    if (!$("chk-accept-terminos").checked) return;
+    try {
+      localStorage.setItem(TERMS_STORAGE_KEY, "true");
+    } catch {}
+    state.termsMandatoryOpen = false;
+    $("terminos-backdrop").classList.add("hidden");
+    showToast(
+      "Términos aceptados",
+      "Puedes consultar la política de uso y seguridad en cualquier momento desde el enlace inferior.",
+      "ok",
+      [],
+      4500
+    );
+  });
+
+  // Modal de salida
+  $("btn-open-exit").addEventListener("click", openExitModal);
+  $("btn-close-exit").addEventListener("click", closeExitModal);
+  $("btn-cancel-exit").addEventListener("click", closeExitModal);
+  $("exit-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("exit-backdrop")) closeExitModal();
+  });
+  $("btn-confirm-exit").addEventListener("click", confirmShutdownSession);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("exit-backdrop").classList.contains("hidden")) closeExitModal();
+    if (!$("reglas-backdrop").classList.contains("hidden")) $("reglas-backdrop").classList.add("hidden");
+    if (!$("updates-backdrop").classList.contains("hidden")) $("updates-backdrop").classList.add("hidden");
+    if (!$("terminos-backdrop").classList.contains("hidden")) closeTermsModal();
+  });
 
   // Dropzone
   const dz = $("pdf-dropzone");
@@ -1285,7 +1617,10 @@ function initEvents() {
   });
 
   const syncEditorFolio = () => {
-    $("ed-folio").value = calcularFolioPreview($("ed-fecha-ingreso").value, $("ed-consecutivo").value);
+    const p = getPatientById(state.editingPatientId);
+    const mm = normalizeMesFolio(p?.mes_folio) || getSelectedMesFolio();
+    const aa = normalizeAnioFolio(p?.anio_folio) || getSelectedAnioFolio();
+    $("ed-folio").value = calcularFolioPreview($("ed-consecutivo").value, mm, aa);
   };
   $("ed-consecutivo").addEventListener("input", syncEditorFolio);
   $("ed-fecha-ingreso").addEventListener("input", syncEditorFolio);
@@ -1511,7 +1846,9 @@ async function runSystemUpdate(zipFile = null) {
 
 (async function bootstrap() {
   initTheme();
+  initFolioPeriod();
   initEvents();
+  checkFirstUseTerms();
   await refreshStatus();
   await loadSession();
   checkForUpdates(false);

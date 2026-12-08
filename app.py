@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import io
 import json
 import os
@@ -13,7 +14,7 @@ from typing import Any
 import zipfile
 
 import aiohttp
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -27,6 +28,7 @@ STATIC_DIR = BASE_DIR / "static"
 SESION_PATH = BASE_DIR / "sesion_actual.json"
 VERSION_PATH = BASE_DIR / "version.json"
 UPDATE_CONFIG_PATH = BASE_DIR / "config_actualizacion.json"
+TERMINOS_PATH = BASE_DIR / "TERMINOS_Y_CONDICIONES.md"
 
 ARCHIVOS_EXCLUIDOS_UPDATE = {
     "sesion_actual.json",
@@ -51,10 +53,11 @@ NOMBRES_RAIZ_PERMITIDOS = {
 }
 EXTS_STATIC_PERMITIDAS = {".html", ".css", ".js", ".svg", ".ico", ".png", ".json", ".woff2"}
 RESTART_EXIT_CODE = 42
+SHUTDOWN_EXIT_CODE = 43
 
 app = FastAPI(
     title="SINBA Urgencias · Captura Directa PDF",
-    version="2.0.0",
+    version="1.1.0",
 )
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,31 +66,45 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 _SESSION_LOCK = asyncio.Lock()
 
 
-def _cargar_sesion() -> dict[str, Any]:
-    if not SESION_PATH.exists():
-        return {
-            "archivo_pdf": "",
-            "consecutivo_inicial": None,
-            "total_paginas": 0,
-            "fecha_carga": "",
-            "registros": [],
-        }
-    try:
-        data = json.loads(SESION_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("registros"), list):
-            regs = data["registros"]
-            if regs and any("tiene_curp_valida" not in r or "mujer_edad_fertil" not in r for r in regs):
-                data["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(regs)
-            return data
-    except Exception:
-        pass
+def _mes_anio_default() -> tuple[str, str]:
+    ahora = datetime.now()
+    return f"{ahora.month:02d}", f"{ahora.year % 100:02d}"
+
+
+def _sesion_vacia(mes_folio: str | None = None, anio_folio: str | None = None) -> dict[str, Any]:
+    mm_def, aa_def = _mes_anio_default()
+    mm = pdf_parser.normalizar_mes_folio(mes_folio) or mm_def
+    aa = pdf_parser.normalizar_anio_folio(anio_folio) or aa_def
     return {
         "archivo_pdf": "",
         "consecutivo_inicial": None,
+        "mes_folio": mm,
+        "anio_folio": aa,
         "total_paginas": 0,
         "fecha_carga": "",
         "registros": [],
     }
+
+
+def _cargar_sesion() -> dict[str, Any]:
+    if not SESION_PATH.exists():
+        return _sesion_vacia()
+    try:
+        data = json.loads(SESION_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("registros"), list):
+            mm_def, aa_def = _mes_anio_default()
+            data["mes_folio"] = pdf_parser.normalizar_mes_folio(data.get("mes_folio")) or mm_def
+            data["anio_folio"] = pdf_parser.normalizar_anio_folio(data.get("anio_folio")) or aa_def
+            regs = data["registros"]
+            if regs and any(
+                "tiene_curp_valida" not in r or "mujer_edad_fertil" not in r or "mes_folio" not in r or "anio_folio" not in r
+                for r in regs
+            ):
+                data["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(regs)
+            return data
+    except Exception:
+        pass
+    return _sesion_vacia()
 
 
 def _guardar_sesion(sesion: dict[str, Any]) -> None:
@@ -112,8 +129,16 @@ def _buscar_registro(sesion: dict[str, Any], patient_id: str) -> tuple[int, dict
 
 
 class ResequenceRequest(BaseModel):
-    folio_inicial: int
+    folio_inicial: int | None = None
     desde_indice: int = 0
+    mes_folio: str | None = None
+    anio_folio: str | None = None
+    incluir_llenados: bool = False
+
+
+class ShutdownRequest(BaseModel):
+    cerrar_edge: bool = True
+    detener_servidor: bool = True
 
 
 class AuditRequest(BaseModel):
@@ -167,6 +192,17 @@ async def api_edge_launch():
 @app.get("/api/reglas")
 async def api_reglas():
     return {"contenido": ollama_service.leer_reglas_sinba()}
+
+
+@app.get("/api/terminos")
+async def api_terminos():
+    contenido = ""
+    if TERMINOS_PATH.exists():
+        contenido = TERMINOS_PATH.read_text(encoding="utf-8")
+    return {
+        "contenido": contenido,
+        "version": _leer_version_local()["version"],
+    }
 
 
 def _leer_version_local() -> dict[str, Any]:
@@ -475,6 +511,40 @@ async def api_system_update(
     }
 
 
+async def _programar_apagado_completo(
+    cerrar_edge: bool = True,
+    detener_servidor: bool = True,
+    delay_sec: float = 0.35,
+) -> None:
+    await asyncio.sleep(delay_sec)
+    if cerrar_edge:
+        try:
+            await asyncio.to_thread(llenar_sinba.cerrar_edge_sinba)
+        except Exception:
+            pass
+    if detener_servidor:
+        exit_code = SHUTDOWN_EXIT_CODE if os.environ.get("SINBA_SUPERVISOR") == "1" else 0
+        os._exit(exit_code)
+
+
+@app.post("/api/system/shutdown")
+async def api_system_shutdown(req: ShutdownRequest | None = Body(default=None)):
+    cfg = req or ShutdownRequest()
+    asyncio.create_task(
+        _programar_apagado_completo(
+            cerrar_edge=cfg.cerrar_edge,
+            detener_servidor=cfg.detener_servidor,
+            delay_sec=0.35,
+        )
+    )
+    return {
+        "ok": True,
+        "cerrando_edge": bool(cfg.cerrar_edge),
+        "deteniendo_servidor": bool(cfg.detener_servidor),
+        "mensaje": "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo Captura SINBA...",
+    }
+
+
 @app.get("/api/session")
 async def api_get_session():
     async with _SESSION_LOCK:
@@ -484,20 +554,18 @@ async def api_get_session():
 @app.delete("/api/session")
 async def api_clear_session():
     async with _SESSION_LOCK:
-        vacio = {
-            "archivo_pdf": "",
-            "consecutivo_inicial": None,
-            "total_paginas": 0,
-            "fecha_carga": "",
-            "registros": [],
-        }
+        actual = _cargar_sesion()
+        vacio = _sesion_vacia(actual.get("mes_folio"), actual.get("anio_folio"))
         _guardar_sesion(vacio)
         return vacio
 
 
 @app.post("/api/pdf/parse")
+@app.post("/api/upload")
 async def api_parse_pdf(
     folio_inicial: str = Form(default=""),
+    mes_folio: str = Form(default=""),
+    anio_folio: str = Form(default=""),
     local_filename: str = Form(default=""),
     file: UploadFile | None = File(default=None),
 ):
@@ -508,6 +576,23 @@ async def api_parse_pdf(
             detail="Debes capturar obligatoriamente el folio consecutivo inicial de Estadística (número mayor a 0) antes de procesar el PDF.",
         )
     consec_inicial = int(digitos)
+
+    mm_param = (mes_folio or "").strip()
+    aa_param = (anio_folio or "").strip()
+    mm_norm = pdf_parser.normalizar_mes_folio(mm_param) if mm_param else ""
+    aa_norm = pdf_parser.normalizar_anio_folio(aa_param) if aa_param else ""
+    if mm_param and not mm_norm:
+        raise HTTPException(status_code=400, detail="El mes de folio (MM) debe estar entre 01 y 12.")
+    if aa_param and not aa_norm:
+        raise HTTPException(status_code=400, detail="El año de folio (AA) debe ser un valor numérico de 2 dígitos (ej. 26).")
+
+    if not mm_norm or not aa_norm:
+        async with _SESSION_LOCK:
+            ses_prev = _cargar_sesion()
+        if not mm_norm:
+            mm_norm = ses_prev.get("mes_folio", "")
+        if not aa_norm:
+            aa_norm = ses_prev.get("anio_folio", "")
 
     if file is not None and file.filename:
         if not file.filename.lower().endswith(".pdf"):
@@ -521,6 +606,8 @@ async def api_parse_pdf(
                 contenido,
                 consec_inicial,
                 file.filename,
+                mm_norm,
+                aa_norm,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Error al procesar PDF: {exc}") from exc
@@ -534,6 +621,8 @@ async def api_parse_pdf(
                 candidato,
                 consec_inicial,
                 candidato.name,
+                mm_norm,
+                aa_norm,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Error al procesar PDF: {exc}") from exc
@@ -547,20 +636,54 @@ async def api_parse_pdf(
 
 @app.post("/api/session/resequence")
 async def api_resequence(req: ResequenceRequest):
-    if req.folio_inicial <= 0:
+    if req.folio_inicial is not None and req.folio_inicial <= 0:
         raise HTTPException(status_code=400, detail="El consecutivo inicial debe ser mayor a 0.")
+
+    mm_param = (req.mes_folio or "").strip() if req.mes_folio is not None else ""
+    aa_param = (req.anio_folio or "").strip() if req.anio_folio is not None else ""
+    mm_norm = pdf_parser.normalizar_mes_folio(mm_param) if mm_param else ""
+    aa_norm = pdf_parser.normalizar_anio_folio(aa_param) if aa_param else ""
+    if mm_param and not mm_norm:
+        raise HTTPException(status_code=400, detail="El mes de folio (MM) debe estar entre 01 y 12.")
+    if aa_param and not aa_norm:
+        raise HTTPException(status_code=400, detail="El año de folio (AA) debe ser un valor numérico de 2 dígitos (ej. 26).")
 
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
         registros = sesion.get("registros", [])
+
+        if mm_norm:
+            sesion["mes_folio"] = mm_norm
+        if aa_norm:
+            sesion["anio_folio"] = aa_norm
+
         if not registros:
+            if mm_norm or aa_norm:
+                if req.folio_inicial is not None and req.desde_indice == 0:
+                    sesion["consecutivo_inicial"] = req.folio_inicial
+                _guardar_sesion(sesion)
+                return sesion
             raise HTTPException(status_code=400, detail="No hay expedientes cargados en la sesión.")
 
         inicio = max(0, min(req.desde_indice, len(registros) - 1))
-        for offset, idx in enumerate(range(inicio, len(registros))):
-            registros[idx]["consecutivo"] = req.folio_inicial + offset
+        mm_activo = sesion.get("mes_folio")
+        aa_activo = sesion.get("anio_folio")
 
-        if inicio == 0:
+        offset_consec = 0
+        for idx in range(inicio, len(registros)):
+            reg = registros[idx]
+            ya_llenado = reg.get("estado") == "Llenado"
+            if ya_llenado and not req.incluir_llenados:
+                continue
+            if req.folio_inicial is not None:
+                reg["consecutivo"] = req.folio_inicial + offset_consec
+                offset_consec += 1
+            if mm_activo:
+                reg["mes_folio"] = mm_activo
+            if aa_activo:
+                reg["anio_folio"] = aa_activo
+
+        if req.folio_inicial is not None and inicio == 0:
             sesion["consecutivo_inicial"] = req.folio_inicial
 
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(registros)
@@ -576,6 +699,8 @@ async def api_update_patient(patient_id: str, payload: dict[str, Any]):
 
         campos_simples = {
             "consecutivo",
+            "mes_folio",
+            "anio_folio",
             "paciente",
             "curp_paciente",
             "fecha_nacimiento",
@@ -623,6 +748,14 @@ async def api_update_patient(patient_id: str, payload: dict[str, Any]):
                 elif k == "consecutivo":
                     dig = "".join(c for c in str(v or "") if c.isdigit())
                     reg["consecutivo"] = int(dig) if dig else 0
+                elif k == "mes_folio":
+                    mm_v = pdf_parser.normalizar_mes_folio(v)
+                    if mm_v:
+                        reg["mes_folio"] = mm_v
+                elif k == "anio_folio":
+                    aa_v = pdf_parser.normalizar_anio_folio(v)
+                    if aa_v:
+                        reg["anio_folio"] = aa_v
                 else:
                     reg[k] = v
 
@@ -801,6 +934,11 @@ async def api_ollama_chat(req: ChatRequest):
 if __name__ == "__main__":
     import uvicorn
 
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
     port = int(os.environ.get("SINBA_PORT", "8000"))
-    print(f"\n  SINBA Urgencias · Captura PDF activo en: http://127.0.0.1:{port}\n")
+    print(f"\n  SINBA Urgencias · Captura PDF activo en: http://127.0.0.1:{port}\n", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, reload=False)

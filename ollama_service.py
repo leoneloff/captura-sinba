@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -9,7 +10,7 @@ import aiohttp
 
 BASE_DIR = Path(__file__).resolve().parent
 REGLAS_PATH = BASE_DIR / "reglas_de_captura_sinba.md"
-OLLAMA_BASE_URL = "http://localhost:11434"
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 MODELOS_PREFERIDOS = ("sinba-vl-fast", "sinba-vl", "qwen2.5vl:3b", "qwen2.5vl:7b")
 
 CAMPOS_EDITABLES = {
@@ -38,7 +39,7 @@ CAMPOS_EDITABLES = {
 
 NOTA_FLUJO_PDF = """
 REGLAS PRIORITARIAS DEL FLUJO PDF ACTUAL (prevalecen sobre valores fijos antiguos de fotos/OCR):
-1. El campo FOLIO impreso en el PDF pertenece a otro departamento y SIEMPRE SE IGNORA. El folio válido de 8 dígitos es el de Estadística: MM + AA (de fecha_ingreso) + 0 + consecutivo.zfill(3).
+1. El campo FOLIO impreso en el PDF pertenece a otro departamento y SIEMPRE SE IGNORA. El folio válido de 8 dígitos es el de Estadística: fórmula dinámica {MM}{AA}0{consecutivo.zfill(3)} usando el Mes (mes_folio) y Año (anio_folio) seleccionados en la barra superior (admite folios rezagados de meses/años anteriores, ej. 11 + 26 + 0 + 145 = 11260145).
 2. Tipo de urgencia, Motivo de atención, Tipo de cama, Traslado transitorio, Atención prehospitalaria y Alta por se toman EXACTAMENTE de lo que dice cada hoja PDF (ej. '1 - URGENCIA CALIFICADA' o '2 - URGENCIA NO CALIFICADA'; '1 - CAMA DE OBSERVACIÓN' o '3 - SIN CAMA'). NUNCA sugieras reemplazarlos por valores fijos obsoletos si ya vienen correctos en la hoja.
 3. Si el código CIE-10 principal inicia con S, T, U o V: SIEMPRE aplica Causa Externa con código X589, descripción SE DESCONOCE y folio de hoja de violencia/lesión 9999. Si inicia con otra letra, Causa Externa queda vacía.
 4. Apartado de Paciente (Beta):
@@ -67,8 +68,12 @@ def _elegir_modelo_default(modelos: list[str]) -> str:
     return modelos[0]
 
 
+def _get_ollama_base_url() -> str:
+    return os.environ.get("OLLAMA_BASE_URL", OLLAMA_BASE_URL).rstrip("/")
+
+
 async def obtener_estado_ollama(timeout_sec: float = 3.0) -> dict[str, Any]:
-    url = f"{OLLAMA_BASE_URL}/api/tags"
+    url = f"{_get_ollama_base_url()}/api/tags"
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
@@ -101,6 +106,8 @@ def _resumen_expediente_para_ia(registro: dict[str, Any]) -> dict[str, Any]:
     claves = [
         "pagina",
         "consecutivo",
+        "mes_folio",
+        "anio_folio",
         "folio",
         "paciente",
         "curp_paciente",
@@ -186,7 +193,7 @@ async def auditar_expediente_ollama(
             "ok": False,
             "modelo": modelo or "sinba-vl-fast",
             "estado_auditoria": "ERROR",
-            "resumen": "Ollama local no responde en http://localhost:11434.",
+            "resumen": f"Ollama local no responde en {_get_ollama_base_url()}.",
             "alertas": [],
             "sugerencias": {},
             "error": estado_ollama.get("error", "Sin conexión con Ollama"),
@@ -226,7 +233,7 @@ async def auditar_expediente_ollama(
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
-            async with session.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload) as resp:
+            async with session.post(f"{_get_ollama_base_url()}/api/chat", json=payload) as resp:
                 if resp.status != 200:
                     body = await resp.text()
                     raise RuntimeError(f"Ollama HTTP {resp.status}: {body[:250]}")
@@ -301,7 +308,7 @@ async def chat_con_ollama(
         return {
             "ok": False,
             "modelo": modelo or "sinba-vl-fast",
-            "respuesta": "No pude conectar con Ollama en http://localhost:11434. Verifica que el servicio local de Ollama esté activo.",
+            "respuesta": f"No pude conectar con Ollama en {_get_ollama_base_url()}. Verifica que el servicio local de Ollama esté activo.",
             "cambios_sugeridos": {},
             "error": estado_ollama.get("error", ""),
         }
@@ -349,7 +356,7 @@ async def chat_con_ollama(
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
-            async with session.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload) as resp:
+            async with session.post(f"{_get_ollama_base_url()}/api/chat", json=payload) as resp:
                 if resp.status != 200:
                     body = await resp.text()
                     raise RuntimeError(f"Ollama HTTP {resp.status}: {body[:250]}")

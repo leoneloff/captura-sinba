@@ -4,7 +4,7 @@
 1. **Cero adivinanzas:** No adivinar ni completar datos ilegibles, borrosos, cortados o ambiguos. Si algo no es 100% claro, detenerse y avisar.
 2. **Fidelidad de datos:** Copiar exactamente números, folios, fechas, horas, códigos y nombres sin reformatear. Apoyarse en `Folioejemplo.jpg` como guía de referencia.
 3. **Observaciones:** Reportar cualquier letra difícil, campo vacío relevante o ambigüedad antes de continuar si impide la captura segura.
-4. **Folio de 8 dígitos:** Construir como `MES (2) + AÑO (2) + CONSECUTIVO (4)` usando el número manuscrito de la hoja (ejemplo: `604` -> `10260604`).
+4. **Folio de 8 dígitos (dinámico para captura corriente y rezagada):** El campo `FOLIO:` impreso en el PDF pertenece a otro departamento y **siempre se ignora**. El folio de Estadística se construye con la fórmula dinámica `{MM}{AA}0{consecutivo}` usando el **Mes (`MM`)**, el **Año (`AA`)** de 2 dígitos y el **folio consecutivo inicial** seleccionados en la barra superior (ejemplos: `11` + `26` + `0` + `145` -> `11260145`; `10` + `26` + `0` + `604` -> `10260604`). Si cambian Mes, Año o Folio inicial antes de llenar los expedientes, se recalcula todo el lote pendiente.
 
 ## 2. Flujo de Captura y Control en el Navegador
 5. **Orden de ejecución:** Verificar primero los datos de la hoja y luego capturar en la pestaña activa de SINBA.

@@ -103,7 +103,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$sc = $ws.CreateShortcut($lnkPath); " ^
   "$sc.TargetPath = $target; " ^
   "$sc.WorkingDirectory = '%APP_DIR%'; " ^
-  "$sc.Description = 'Captura SINBA Urgencias PDF'; " ^
+  "$sc.WindowStyle = 7; " ^
+  "$sc.Description = 'Captura SINBA Urgencias PDF (Inicio silencioso)'; " ^
   "$edgeIcon = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; " ^
   "if (-not (Test-Path $edgeIcon)) { $edgeIcon = 'C:\Program Files\Microsoft\Edge\Application\msedge.exe' }; " ^
   "if (Test-Path $edgeIcon) { $sc.IconLocation = ($edgeIcon + ',0') } else { $sc.IconLocation = 'shell32.dll,13' }; " ^
