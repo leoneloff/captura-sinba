@@ -76,9 +76,10 @@ const state = {
   estadosFoliosDb: {},
   lastFolioCheck: null,
   pendingDupContext: null,
-  canal: "beta",
-  versionLocal: "1.3.0-beta.1",
-  dbArchivo: "historial_folios_beta.db",
+  canal: "estable",
+  versionLocal: "1.3.0",
+  dbArchivo: "historial_folios.db",
+  featureMultiPestana: false,
   sinbaTabs: [],
   selectedTargetId: "",
   capturasActivas: 0,
@@ -316,7 +317,7 @@ function populateSelect(selectEl, options, currentVal = "") {
 }
 
 function syncBuildChannelUI(versionStr, canalStr = "", dbArchivo = "") {
-  const ver = String(versionStr || state.versionLocal || "1.3.0-beta.1").trim();
+  const ver = String(versionStr || state.versionLocal || "1.3.0").trim();
   const canal = String(canalStr || (ver.toLowerCase().includes("beta") ? "beta" : "estable")).trim().toLowerCase();
   state.versionLocal = ver;
   state.canal = canal;
@@ -337,8 +338,19 @@ function syncBuildChannelUI(versionStr, canalStr = "", dbArchivo = "") {
       betaTag.title = `Compilación beta aislada · Base local ${state.dbArchivo || "historial_folios_beta.db"}`;
       betaTag.classList.remove("hidden");
     } else {
+      betaTag.textContent = "";
       betaTag.classList.add("hidden");
     }
+  }
+}
+
+function syncMultiTabVisibility() {
+  const picker = $("sinba-tab-picker");
+  if (!picker) return;
+  if (state.featureMultiPestana) {
+    picker.classList.remove("hidden");
+  } else {
+    picker.classList.add("hidden");
   }
 }
 
@@ -573,6 +585,10 @@ function renderSinbaTabsSelector(pestanas = null) {
 }
 
 async function refreshSinbaTabs(showFeedback = false) {
+  if (!state.featureMultiPestana) {
+    syncMultiTabVisibility();
+    return null;
+  }
   const btn = $("btn-refresh-tabs");
   if (showFeedback && btn) btn.disabled = true;
   try {
@@ -646,8 +662,10 @@ async function refreshStatus() {
     if (data.carpeta_urgencias) {
       renderUrgenciasFolderBadge(data.carpeta_urgencias);
     }
+    state.featureMultiPestana = Boolean(data.features?.multi_pestana);
+    syncMultiTabVisibility();
     state.capturasActivas = Number(data.capturas_activas || 0);
-    if (Array.isArray(data.pestanas_sinba)) {
+    if (state.featureMultiPestana && Array.isArray(data.pestanas_sinba)) {
       renderSinbaTabsSelector(data.pestanas_sinba);
     }
 
@@ -670,7 +688,7 @@ async function refreshStatus() {
     if (data.edge.sinba_abierto) {
       pillSinba.className = "status-pill ok";
       $("pill-sinba-text").textContent =
-        totalSinba > 1 ? `SINBA (${totalSinba} pestañas)` : "SINBA activo";
+        state.featureMultiPestana && totalSinba > 1 ? `SINBA (${totalSinba} pestañas)` : "SINBA activo";
     } else if (data.edge.conectado) {
       pillSinba.className = "status-pill warn";
       $("pill-sinba-text").textContent = "Sin pestaña SINBA";
@@ -1438,7 +1456,9 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
     }
   }
 
-  const targetIdElegido = ($("select-sinba-tab")?.value || state.selectedTargetId || "").trim() || null;
+  const targetIdElegido = state.featureMultiPestana
+    ? ($("select-sinba-tab")?.value || state.selectedTargetId || "").trim() || null
+    : null;
 
   state.busyFillIds.add(patientId);
   if (targetIdElegido) {
@@ -1487,7 +1507,7 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
     scheduleInitialFolioCheck(false);
 
     const r = data.resultado;
-    const pestLbl = data.indice_visual || r.indice_visual || "SINBA";
+    const pestLbl = state.featureMultiPestana ? data.indice_visual || r.indice_visual || "SINBA" : "SINBA";
     if (data.pausado_en_paciente) {
       showToast(
         `Captura detenida en Paciente (${pestLbl}) · Revisión manual`,
@@ -2765,8 +2785,8 @@ async function checkForUpdates(manual = false) {
   try {
     const info = await apiFetch(`/api/system/version${manual ? "?force=true" : ""}`);
     state.updateInfo = info;
-    syncBuildChannelUI(info.version_local || "1.3.0-beta.1", info.canal || "");
-    const verTxt = `v${info.version_local || "1.3.0-beta.1"}`;
+    syncBuildChannelUI(info.version_local || "1.3.0", info.canal || "");
+    const verTxt = `v${info.version_local || "1.3.0"}`;
 
     const pillBtn = $("btn-open-updates");
     const banner = $("update-banner");
@@ -2871,6 +2891,7 @@ function syncTopbarHeightVar() {
 (async function bootstrap() {
   initTheme();
   syncTopbarHeightVar();
+  syncMultiTabVisibility();
   initFolioPeriod();
   initEvents();
   checkFirstUseTerms();

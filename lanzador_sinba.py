@@ -77,6 +77,8 @@ ZIP_PATRONES_EXCLUIDOS = (
     "*.key",
     "*.pem",
     "expediente_*.json",
+    "verify_*.py",
+    "test_*.py",
 )
 ZIP_EXTS_RAIZ_PERMITIDAS = {".py", ".md"}
 ZIP_NOMBRES_RAIZ_PERMITIDOS = {
@@ -93,13 +95,13 @@ def _leer_info_version_local(version_path: Path = VERSION_PATH) -> tuple[str, st
         if version_path.exists():
             data = json.loads(version_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                ver = str(data.get("version") or "1.3.0-beta.1").strip()
+                ver = str(data.get("version") or "1.3.0").strip()
                 canal_raw = str(data.get("canal") or "").strip().lower()
                 canal = canal_raw if canal_raw in ("beta", "estable") else ("beta" if "beta" in ver.lower() else "estable")
                 return ver, canal
     except Exception:
         pass
-    return "1.3.0-beta.1", "beta"
+    return "1.3.0", "estable"
 
 
 def _leer_version_local() -> str:
@@ -208,6 +210,9 @@ def generar_paquete_zip_beta(
         "tamano_kb": round(ruta_zip.stat().st_size / 1024, 1),
         "archivos": sorted(incluidos),
     }
+
+
+generar_paquete_zip = generar_paquete_zip_beta
 
 
 def _localizar_python_servidor() -> str:
@@ -483,7 +488,7 @@ class LanzadorSinbaApp:
 
         self.btn_empaquetar = tk.Button(
             btn_row,
-            text=f"Empaquetar .zip beta (Escritorio)" if es_beta else "Generar paquete .zip limpio",
+            text="Empaquetar .zip beta (Escritorio)" if es_beta else f"Generar paquete .zip (v{self.version})",
             command=self.empaquetar_zip_beta,
             font=("Segoe UI", 9),
             bg="#F1F5F9",
@@ -564,7 +569,7 @@ class LanzadorSinbaApp:
         try:
             self.btn_empaquetar.config(
                 state="normal",
-                text="Empaquetar .zip beta (Escritorio)" if es_beta else "Generar paquete .zip limpio",
+                text="Empaquetar .zip beta (Escritorio)" if es_beta else f"Generar paquete .zip (v{self.version})",
             )
         except Exception:
             pass
@@ -586,13 +591,13 @@ class LanzadorSinbaApp:
         try:
             self.btn_empaquetar.config(
                 state="normal",
-                text="Empaquetar .zip beta (Escritorio)" if es_beta else "Generar paquete .zip limpio",
+                text="Empaquetar .zip beta (Escritorio)" if es_beta else f"Generar paquete .zip (v{self.version})",
             )
         except Exception:
             pass
         messagebox.showerror(
             "Error al generar paquete .zip",
-            f"No se pudo generar el paquete beta:\n{err_msg}",
+            f"No se pudo generar el paquete .zip:\n{err_msg}",
             parent=self.root,
         )
 

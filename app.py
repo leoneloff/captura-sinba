@@ -74,6 +74,9 @@ EXTS_STATIC_PERMITIDAS = {".html", ".css", ".js", ".svg", ".ico", ".png", ".json
 RESTART_EXIT_CODE = 42
 SHUTDOWN_EXIT_CODE = 43
 
+# Banderas de características de producción
+FEATURE_MULTI_PESTANA = False
+
 # Límites de seguridad y validación
 MAX_FOLIO = 9999
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -128,13 +131,13 @@ _exit_code_override: int | None = None
 
 
 def _leer_version_local() -> dict[str, Any]:
-    default = {"version": "1.3.0-beta.1", "canal": "beta", "fecha": "", "notas": ""}
+    default = {"version": "1.3.0", "canal": "estable", "fecha": "", "notas": ""}
     if not VERSION_PATH.exists():
         return default
     try:
         data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            ver = str(data.get("version") or "1.3.0-beta.1").strip()
+            ver = str(data.get("version") or "1.3.0").strip()
             canal_raw = str(data.get("canal") or "").strip().lower()
             canal = canal_raw if canal_raw in ("beta", "estable") else ("beta" if "beta" in ver.lower() else "estable")
             return {
@@ -741,7 +744,10 @@ async def api_status():
         },
         "captura_en_curso": llenar_sinba.hay_capturas_activas(),
         "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
-        "pestanas_sinba": edge.get("pestanas_sinba", []),
+        "pestanas_sinba": edge.get("pestanas_sinba", []) if FEATURE_MULTI_PESTANA else [],
+        "features": {
+            "multi_pestana": FEATURE_MULTI_PESTANA,
+        },
         "version_info": _leer_version_local(),
         "folio_db": {
             "canal": db.canal,
@@ -2206,7 +2212,8 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
         except Exception:
             pass
 
-    # Bloqueo independiente por target_id administrado en llenar_sinba._TAB_LOCKS (permite 2 pestañas en paralelo)
+    # Bloqueo independiente por target_id administrado en llenar_sinba._TAB_LOCKS
+    target_id_efectivo = req.target_id if FEATURE_MULTI_PESTANA else None
     try:
         resultado = await _run_cdp_with_timeout(
             llenar_sinba.llenar_expediente_en_edge,
@@ -2216,7 +2223,7 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             req.incluir_paciente,
             req.reanudar_desde_paciente,
             True,
-            req.target_id,
+            target_id_efectivo,
             _on_pestana_adquirida,
             timeout_sec=CDP_FILL_TIMEOUT,
         )

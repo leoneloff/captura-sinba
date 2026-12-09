@@ -32,8 +32,11 @@ CDP_PORT = int(os.environ.get("SINBA_CDP_PORT", "9222"))
 CDP_URL = f"http://localhost:{CDP_PORT}"
 SINBA_URL = "https://sinba.salud.gob.mx/SIS-SEUL/08_Chihuahua"
 
+# Bandera de característica multi-pestaña (oculta en producción v1.3.0)
+FEATURE_MULTI_PESTANA = False
+
 # Administrador de bloqueos independientes por pestaña (target_id) y locks auxiliares
-MAX_CAPTURAS_PARALELAS = 2
+MAX_CAPTURAS_PARALELAS = 2 if FEATURE_MULTI_PESTANA else 1
 _EDGE_LAUNCH_LOCK = threading.Lock()
 _EXP_FILE_LOCK = threading.Lock()
 
