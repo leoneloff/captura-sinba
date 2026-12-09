@@ -66,14 +66,33 @@ const state = {
   ollamaConnected: null,
   autoCollapsedChatOnce: false,
   chatMessages: [],
-  busyFillId: null,
+  busyFillIds: new Set(),
   busyAuditId: null,
   updateInfo: null,
   mesFolio: "",
   anioFolio: "26",
   termsLoaded: false,
   termsMandatoryOpen: false,
+  estadosFoliosDb: {},
+  lastFolioCheck: null,
+  pendingDupContext: null,
+  canal: "estable",
+  versionLocal: "1.3.0",
+  dbArchivo: "historial_folios.db",
+  featureMultiPestana: false,
+  sinbaTabs: [],
+  selectedTargetId: "",
+  capturasActivas: 0,
+  carpetaUrgencias: {
+    ruta: "",
+    existe: false,
+    total_archivos: 0,
+    total_registrados_db: 0,
+  },
 };
+
+let _folioCheckTimer = null;
+let _folioCheckSeq = 0;
 
 const THEME_STORAGE_KEY = "sinba_theme";
 const MES_FOLIO_STORAGE_KEY = "sinba_mes_folio";
@@ -297,10 +316,358 @@ function populateSelect(selectEl, options, currentVal = "") {
   selectEl.value = currentVal || "";
 }
 
+function syncBuildChannelUI(versionStr, canalStr = "", dbArchivo = "") {
+  const ver = String(versionStr || state.versionLocal || "1.3.0").trim();
+  const canal = String(canalStr || (ver.toLowerCase().includes("beta") ? "beta" : "estable")).trim().toLowerCase();
+  state.versionLocal = ver;
+  state.canal = canal;
+  if (dbArchivo) state.dbArchivo = dbArchivo;
+
+  const verTxt = `v${ver}`;
+  const pill = $("version-pill-text");
+  if (pill) pill.textContent = verTxt;
+  const footerVer = $("footer-version");
+  if (footerVer) footerVer.textContent = verTxt;
+  const updVer = $("upd-local-ver");
+  if (updVer) updVer.textContent = verTxt;
+
+  const betaTag = $("brand-beta-tag");
+  if (betaTag) {
+    if (canal === "beta" || ver.toLowerCase().includes("beta")) {
+      betaTag.textContent = `BETA · ${verTxt}`;
+      betaTag.title = `Compilación beta aislada · Base local ${state.dbArchivo || "historial_folios_beta.db"}`;
+      betaTag.classList.remove("hidden");
+    } else {
+      betaTag.textContent = "";
+      betaTag.classList.add("hidden");
+    }
+  }
+}
+
+function syncMultiTabVisibility() {
+  const picker = $("sinba-tab-picker");
+  if (!picker) return;
+  if (state.featureMultiPestana) {
+    picker.classList.remove("hidden");
+  } else {
+    picker.classList.add("hidden");
+  }
+}
+
+async function verificarFolioEnServidor(mes, anio, consecutivo, registrarAlerta = false) {
+  const mm = normalizeMesFolio(mes);
+  const aa = normalizeAnioFolio(anio);
+  const consecNum = Number(consecutivo);
+  if (!mm || !aa || !Number.isInteger(consecNum) || consecNum < 1 || consecNum > 9999) {
+    return null;
+  }
+  const qs = new URLSearchParams({
+    mes: mm,
+    anio: aa,
+    consecutivo: String(consecNum),
+    registrar_alerta: registrarAlerta ? "true" : "false",
+  });
+  return apiFetch(`/api/folios/verificar?${qs.toString()}`);
+}
+
+function renderInitialFolioDuplicateBanner(check) {
+  const banner = $("folio-dup-banner");
+  if (!banner) return;
+  if (!check || !check.ocupado || !check.registro_existente) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const reg = check.registro_existente;
+  const fechaTexto =
+    reg.actualizado_en && reg.actualizado_en !== reg.creado_en
+      ? `registrado el ${reg.creado_en} (actualizado ${reg.actualizado_en})`
+      : `registrado el ${reg.creado_en}`;
+  $("folio-dup-title").textContent = `Aviso preventivo: el folio ${check.folio} ya existe localmente (${reg.estado})`;
+  $("folio-dup-detail").textContent = `Este folio fue ${fechaTexto}. Verifique para evitar duplicar un folio en SINBA.`;
+
+  const btnJump = $("btn-jump-next-folio");
+  const btnJumpTxt = $("btn-jump-next-folio-text");
+  if (check.siguiente_consecutivo && check.siguiente_folio) {
+    btnJump.classList.remove("hidden");
+    btnJump.disabled = false;
+    btnJumpTxt.textContent = `Saltar al #${check.siguiente_consecutivo} (${check.siguiente_folio})`;
+  } else {
+    btnJump.classList.add("hidden");
+  }
+  banner.classList.remove("hidden");
+}
+
+async function checkInitialFolioDuplicate(registrarAlerta = true) {
+  const folioVal = ($("input-folio-inicial")?.value || "").trim();
+  const mm = getSelectedMesFolio();
+  const aa = getSelectedAnioFolio();
+  if (!/^\d{1,4}$/.test(folioVal) || Number(folioVal) < 1 || Number(folioVal) > 9999) {
+    state.lastFolioCheck = null;
+    renderInitialFolioDuplicateBanner(null);
+    return null;
+  }
+  const seq = ++_folioCheckSeq;
+  try {
+    const res = await verificarFolioEnServidor(mm, aa, Number(folioVal), registrarAlerta);
+    if (seq !== _folioCheckSeq) return null;
+    state.lastFolioCheck = res;
+    renderInitialFolioDuplicateBanner(res);
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+function scheduleInitialFolioCheck(registrarAlerta = true) {
+  clearTimeout(_folioCheckTimer);
+  _folioCheckTimer = setTimeout(() => {
+    checkInitialFolioDuplicate(registrarAlerta);
+  }, 220);
+}
+
+async function registrarEstadoFolioSQLite(patient, estado) {
+  if (!patient) return null;
+  const mm = normalizeMesFolio(patient.mes_folio) || getSelectedMesFolio();
+  const aa = normalizeAnioFolio(patient.anio_folio) || getSelectedAnioFolio();
+  const consec = Number(patient.consecutivo || 0);
+  if (!mm || !aa || !Number.isInteger(consec) || consec < 1 || consec > 9999) {
+    showToast("Folio inválido", "El expediente debe contar con Mes, Año y Consecutivo válidos (1 a 9999).", "warn");
+    return null;
+  }
+  const data = await apiFetch("/api/folios/registrar", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      mes: mm,
+      anio: aa,
+      consecutivo: consec,
+      estado,
+      patient_id: patient.id,
+      hash_pdf: state.session.hash_pdf || "",
+      pestana_edge: "Consola Captura SINBA",
+    }),
+  });
+  if (data.estados_folios_db) {
+    state.estadosFoliosDb = { ...state.estadosFoliosDb, ...data.estados_folios_db };
+  } else if (data.registro?.folio) {
+    state.estadosFoliosDb[data.registro.folio] = data.registro;
+  }
+  patient.estado_folio_db = estado;
+  renderAll();
+  scheduleInitialFolioCheck(false);
+  showToast(
+    `Folio ${data.registro?.folio || patient.folio} marcado como ${estado}`,
+    `Guardado en el historial local (${data.db_archivo || state.dbArchivo}) sin datos clínicos.`,
+    estado === "CONFIRMADO" ? "ok" : "warn",
+    [],
+    3800
+  );
+  return data;
+}
+
+function openDupFolioModal(patientId, reanudarDesdePaciente, check) {
+  state.pendingDupContext = { patientId, reanudarDesdePaciente, check };
+  const reg = check.registro_existente || {};
+  $("dup-folio-summary").textContent =
+    `El folio ${check.folio} ya fue registrado localmente con estado ${reg.estado || "PRELLENADO"} el ${reg.creado_en || "—"}.`;
+  $("dup-modal-folio-actual").textContent = `${check.folio} (#${check.consecutivo})`;
+  $("dup-modal-folio-siguiente").textContent = check.siguiente_folio
+    ? `${check.siguiente_folio} (#${check.siguiente_consecutivo})`
+    : "Sin folio libre";
+  $("dup-modal-meta").textContent =
+    reg.actualizado_en && reg.actualizado_en !== reg.creado_en
+      ? `Última actualización local: ${reg.actualizado_en} · Base: ${check.db_archivo || state.dbArchivo}.`
+      : `Registro local en ${check.db_archivo || state.dbArchivo} (sin datos personales).`;
+
+  const btnJump = $("btn-dup-jump-folio");
+  if (check.siguiente_consecutivo && check.siguiente_folio) {
+    btnJump.classList.remove("hidden");
+    $("btn-dup-jump-folio-text").textContent = `Saltar al folio #${check.siguiente_consecutivo} (${check.siguiente_folio})`;
+  } else {
+    btnJump.classList.add("hidden");
+  }
+  $("dup-folio-backdrop").classList.remove("hidden");
+}
+
+function closeDupFolioModal() {
+  state.pendingDupContext = null;
+  $("dup-folio-backdrop").classList.add("hidden");
+}
+
+async function loadBitacoraModal() {
+  const tbody = $("bitacora-tbody");
+  tbody.innerHTML = `<tr><td colspan="5" class="empty-state">Cargando bitácora técnica...</td></tr>`;
+  try {
+    const data = await apiFetch("/api/bitacora?limite=80");
+    $("bitacora-subtitle").textContent =
+      `Base local: ${data.db_archivo} · Canal: ${data.canal} · ${data.total} evento(s) operativos recientes (sin PII)`;
+    const eventos = data.eventos || [];
+    if (!eventos.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No hay eventos técnicos registrados todavía en esta base local.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = eventos
+      .map((ev) => {
+        const nivCls = ev.nivel === "ERROR" ? "badge-err" : ev.nivel === "WARN" ? "badge-warn" : "badge-navy";
+        return `
+          <tr>
+            <td class="mono">${escapeHtml(ev.fecha_hora)}</td>
+            <td><span class="badge ${nivCls}">${escapeHtml(ev.nivel)}</span></td>
+            <td class="mono">${escapeHtml(ev.codigo_evento)}</td>
+            <td class="mono">${escapeHtml(ev.folio_relacionado || "—")}</td>
+            <td>${escapeHtml(ev.detalle_operativo || "")}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">Error al consultar bitácora: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function formatSinbaTabOption(tab) {
+  const estadoTxt = tab.ocupada ? "En captura" : "Disponible";
+  const titCorto = (tab.titulo || "SINBA-SEUL").slice(0, 22);
+  return `${tab.indice_visual} · ${titCorto} (${estadoTxt})`;
+}
+
+function updateSelectedTabStatusPill() {
+  const pill = $("sinba-tab-state-pill");
+  if (!pill) return;
+  const tab = state.sinbaTabs.find((t) => t.target_id === state.selectedTargetId);
+  if (!tab) {
+    pill.className = "badge badge-neutral";
+    pill.textContent = state.sinbaTabs.length ? "Sin selección" : "Sin SINBA";
+    return;
+  }
+  if (tab.ocupada) {
+    pill.className = "badge badge-warn";
+    pill.textContent = tab.folio_activo ? `En captura (${tab.folio_activo})` : "En captura";
+  } else {
+    pill.className = "badge badge-done";
+    pill.textContent = "Disponible";
+  }
+}
+
+function renderSinbaTabsSelector(pestanas = null) {
+  if (Array.isArray(pestanas)) {
+    state.sinbaTabs = pestanas;
+  }
+  const sel = $("select-sinba-tab");
+  if (!sel) return;
+
+  const tabs = state.sinbaTabs || [];
+  sel.innerHTML = "";
+  if (!tabs.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Sin pestañas SINBA abiertas";
+    sel.appendChild(opt);
+    state.selectedTargetId = "";
+    updateSelectedTabStatusPill();
+    return;
+  }
+
+  for (const t of tabs) {
+    const opt = document.createElement("option");
+    opt.value = t.target_id;
+    opt.textContent = formatSinbaTabOption(t);
+    sel.appendChild(opt);
+  }
+
+  const stillExists = tabs.some((t) => t.target_id === state.selectedTargetId);
+  if (!stillExists) {
+    const firstFree = tabs.find((t) => !t.ocupada);
+    state.selectedTargetId = (firstFree || tabs[0]).target_id;
+  }
+  sel.value = state.selectedTargetId;
+  updateSelectedTabStatusPill();
+}
+
+async function refreshSinbaTabs(showFeedback = false) {
+  if (!state.featureMultiPestana) {
+    syncMultiTabVisibility();
+    return null;
+  }
+  const btn = $("btn-refresh-tabs");
+  if (showFeedback && btn) btn.disabled = true;
+  try {
+    const data = await apiFetch("/api/edge/pestanas");
+    state.capturasActivas = Number(data.capturas_activas || 0);
+    renderSinbaTabsSelector(data.pestanas || []);
+
+    const pillSinba = $("pill-sinba");
+    if (data.conectado && data.total_sinba > 0) {
+      pillSinba.className = "status-pill ok";
+      $("pill-sinba-text").textContent =
+        data.total_sinba > 1 ? `SINBA (${data.total_sinba} pestañas)` : "SINBA activo";
+    } else if (data.conectado) {
+      pillSinba.className = "status-pill warn";
+      $("pill-sinba-text").textContent = "Sin pestaña SINBA";
+    } else {
+      pillSinba.className = "status-pill";
+      $("pill-sinba-text").textContent = "SINBA en espera";
+    }
+
+    if (showFeedback) {
+      showToast(
+        "Pestañas SINBA actualizadas",
+        data.total_sinba
+          ? `${data.total_sinba} pestaña(s) de SINBA detectada(s) en Microsoft Edge.`
+          : "No se detectaron pestañas abiertas del portal SINBA.",
+        data.total_sinba ? "ok" : "warn",
+        [],
+        3200
+      );
+    }
+    return data;
+  } catch (err) {
+    if (showFeedback) {
+      showToast("Error al consultar pestañas SINBA", err.message, "err");
+    }
+    return null;
+  } finally {
+    if (showFeedback && btn) btn.disabled = false;
+  }
+}
+
+function renderUrgenciasFolderBadge(info = null) {
+  if (info && typeof info === "object") {
+    state.carpetaUrgencias = {
+      ruta: info.ruta || state.carpetaUrgencias.ruta || "",
+      existe: Boolean(info.existe ?? true),
+      total_archivos: Number(info.total_archivos || 0),
+      total_registrados_db: Number(info.total_registrados_db || 0),
+    };
+  }
+  const badge = $("urgencias-folder-count");
+  const btn = $("btn-read-urgencias-folder");
+  const n = state.carpetaUrgencias.total_archivos;
+  if (badge) {
+    badge.textContent = n === 1 ? "1 PDF" : `${n} PDFs`;
+    badge.className = `badge mono ${n > 0 ? "badge-done" : "badge-neutral"}`;
+  }
+  if (btn && state.carpetaUrgencias.ruta) {
+    btn.title = `Carpeta: ${state.carpetaUrgencias.ruta} (${n} archivo(s) PDF disponibles)`;
+  }
+}
+
 async function refreshStatus() {
   try {
     const data = await apiFetch("/api/status");
     if (data.catalogos) state.catalogos = data.catalogos;
+    if (data.version_info) {
+      syncBuildChannelUI(data.version_info.version, data.version_info.canal, data.folio_db?.db_archivo);
+    }
+    if (data.carpeta_urgencias) {
+      renderUrgenciasFolderBadge(data.carpeta_urgencias);
+    }
+    state.featureMultiPestana = Boolean(data.features?.multi_pestana);
+    syncMultiTabVisibility();
+    state.capturasActivas = Number(data.capturas_activas || 0);
+    if (state.featureMultiPestana && Array.isArray(data.pestanas_sinba)) {
+      renderSinbaTabsSelector(data.pestanas_sinba);
+    }
 
     // Estado de Microsoft Edge CDP
     const pillEdge = $("pill-edge");
@@ -317,9 +684,11 @@ async function refreshStatus() {
 
     // Estado de pestaña SINBA
     const pillSinba = $("pill-sinba");
+    const totalSinba = Number(data.edge.total_sinba || (data.pestanas_sinba || []).length || 0);
     if (data.edge.sinba_abierto) {
       pillSinba.className = "status-pill ok";
-      $("pill-sinba-text").textContent = "SINBA activo";
+      $("pill-sinba-text").textContent =
+        state.featureMultiPestana && totalSinba > 1 ? `SINBA (${totalSinba} pestañas)` : "SINBA activo";
     } else if (data.edge.conectado) {
       pillSinba.className = "status-pill warn";
       $("pill-sinba-text").textContent = "Sin pestaña SINBA";
@@ -382,6 +751,7 @@ async function loadSession() {
   try {
     const ses = await apiFetch("/api/session");
     state.session = ses;
+    state.estadosFoliosDb = ses.estados_folios_db || {};
     if (ses.registros && ses.registros.length > 0) {
       const sesMes = normalizeMesFolio(ses.mes_folio);
       const sesAnio = normalizeAnioFolio(ses.anio_folio);
@@ -403,6 +773,7 @@ async function loadSession() {
       state.selectedPatientId = ses.registros[0].id;
     }
     renderAll();
+    scheduleInitialFolioCheck(false);
   } catch (err) {
     showToast("Error al cargar la sesión local", err.message, "err");
   }
@@ -463,11 +834,15 @@ function renderTable() {
     if (state.filter === "alertas") {
       const hasWarnOrErr = (r.alertas || []).some((a) => a.nivel === "error" || a.nivel === "warning");
       if (!hasWarnOrErr) return false;
+    } else if (state.filter === "especiales") {
+      const esEspecial = Boolean(r.tiene_multiples_diagnosticos || r.es_paciente_desconocido || r.posible_paciente_nn);
+      if (!esEspecial) return false;
     } else if (state.filter !== "todos" && r.estado !== state.filter) {
       return false;
     }
     if (!q) return true;
-    const hay = `${r.folio} ${r.consecutivo} ${r.paciente} ${r.medico} ${r.curp_medico} ${r.cie10} ${r.descripcion_cie} ${r.tipo_urgencia} ${r.tipo_cama} ${r.alta_por}`.toUpperCase();
+    const extraDiags = (r.diagnosticos || []).map((d) => `${d.codigo || ""} ${d.descripcion || ""}`).join(" ");
+    const hay = `${r.folio} ${r.consecutivo} ${r.paciente} ${r.medico} ${r.curp_medico} ${r.cie10} ${r.descripcion_cie} ${extraDiags} ${r.tipo_urgencia} ${r.tipo_cama} ${r.alta_por}`.toUpperCase();
     return hay.includes(q);
   });
 
@@ -483,7 +858,7 @@ function renderTable() {
       const isDup = dups.has(r.folio);
       const isFilled = r.estado === "Llenado";
       const isPausedManual = Boolean(r.pausado_en_paciente) || r.estado === "Requiere revisión manual";
-      const isFilling = state.busyFillId === r.id;
+      const isFilling = state.busyFillIds.has(r.id);
       const isAuditing = state.busyAuditId === r.id;
 
       const errCount = (r.alertas || []).filter((a) => a.nivel === "error").length;
@@ -502,6 +877,32 @@ function renderTable() {
       const domBadge = r.domicilio_completo
         ? ""
         : `<span class="badge badge-warn" title="Datos de domicilio incompletos en PDF: ${escapeHtml((r.domicilio_faltantes || []).join(", "))}">Dom. incompleto</span>`;
+
+      const pendNN = Array.isArray(r.campos_pendientes_confirmar) ? r.campos_pendientes_confirmar : [];
+      let nnBadgeHtml = "";
+      if (r.es_paciente_desconocido) {
+        nnBadgeHtml = `<span class="badge badge-warn" title="Perfil Paciente NN / Desconocido activo (${pendNN.length} campo(s) en amarillo por confirmar)">Paciente NN${pendNN.length ? ` · ${pendNN.length} por confirmar` : ""}</span>`;
+      } else if (r.posible_paciente_nn) {
+        nnBadgeHtml = `<button type="button" class="btn-mini-folio is-omit" data-act="apply-nn" data-id="${escapeHtml(r.id)}" title="Aplicar perfil administrativo estándar para paciente NN / inconsciente">Aplicar perfil NN</button>`;
+      }
+      const hashPrevBadge = r.ya_registrado_hash_db
+        ? `<span class="badge badge-navy" title="Coincidencia hash_pdf en SQLite (folio previo ${escapeHtml(r.folio_previo_db || "—")})">Hash en SQLite (${escapeHtml(r.folio_previo_db || "previo")})</span>`
+        : "";
+
+      const diagsList = Array.isArray(r.diagnosticos) ? r.diagnosticos : [];
+      const hasMultiDx = diagsList.length > 1;
+      const multiDxBadgeHtml = hasMultiDx
+        ? `<span class="badge badge-multi-dx" title="Expediente con ${diagsList.length} diagnósticos CIE-10. Capture todos en SINBA para no omitir secundarios.">⚠ ${diagsList.length} diagnósticos</span>`
+        : "";
+      const multiDxChipsHtml = hasMultiDx
+        ? `<div class="multi-dx-chips">${diagsList
+            .slice(1, 5)
+            .map(
+              (d, idxD) =>
+                `<span class="dx-chip" title="Diagnóstico #${idxD + 2}: ${escapeHtml(d.codigo)} — ${escapeHtml(d.descripcion || "Sin descripción")}">+${idxD + 2} ${escapeHtml(d.codigo)}</span>`
+            )
+            .join("")}</div>`
+        : "";
 
       const pauseHintHtml =
         isPausedManual && r.motivo_pausa_paciente
@@ -524,6 +925,31 @@ function renderTable() {
         auditBadge = `<span class="badge ${cls}" title="${escapeHtml(r.auditoria_ia.resumen)}">Validación IA: ${escapeHtml(st)}</span>`;
       }
 
+      const dbRec = state.estadosFoliosDb[r.folio] || null;
+      const dbEstado = dbRec ? dbRec.estado : r.estado_folio_db || "";
+      let dbBadge = "";
+      if (dbEstado) {
+        const dbCls = dbEstado === "CONFIRMADO" ? "badge-done" : dbEstado === "OMITIDO" ? "badge-warn" : "badge-navy";
+        const pestInfo = dbRec?.pestana_edge ? ` · ${dbRec.pestana_edge}` : "";
+        const dbTip = dbRec ? `Registrado: ${dbRec.creado_en} · Actualizado: ${dbRec.actualizado_en}${pestInfo}` : "Estado en historial SQLite local";
+        dbBadge = `<span class="badge ${dbCls}" title="${escapeHtml(dbTip)}">SQLite: ${escapeHtml(dbEstado)}</span>`;
+      }
+      const dbQuickHtml =
+        dbEstado || isFilled
+          ? `<div class="folio-db-quick-row">
+               ${
+                 dbEstado !== "CONFIRMADO"
+                   ? `<button type="button" class="btn-mini-folio is-confirm" data-act="folio-confirm" data-id="${escapeHtml(r.id)}" title="Marcar folio como CONFIRMADO en historial local">Confirmar</button>`
+                   : ""
+               }
+               ${
+                 dbEstado !== "OMITIDO"
+                   ? `<button type="button" class="btn-mini-folio is-omit" data-act="folio-omit" data-id="${escapeHtml(r.id)}" title="Marcar folio como OMITIDO en historial local">Omitir</button>`
+                   : ""
+               }
+             </div>`
+          : "";
+
       const ceBadge = r.requiere_causa_externa
         ? `<span class="badge badge-warn" title="CIE-10 inicia con S, T, U o V">C. Ext.: ${escapeHtml(r.causa_externa?.codigo_cie || "X589")} / ${escapeHtml(r.causa_externa?.folio_lesion || "9999")}</span>`
         : "";
@@ -537,7 +963,7 @@ function renderTable() {
         : "";
 
       return `
-        <tr data-id="${escapeHtml(r.id)}" class="${isSelected ? "selected-row" : ""} ${isFilled ? "row-filled" : ""} ${isPausedManual ? "row-manual" : ""}">
+        <tr data-id="${escapeHtml(r.id)}" class="${isSelected ? "selected-row" : ""} ${isFilled ? "row-filled" : ""} ${isPausedManual ? "row-manual" : ""} ${r.es_paciente_desconocido && pendNN.length ? "row-nn-pending" : ""} ${hasMultiDx ? "row-multi-dx" : ""}">
           <td class="mono">${escapeHtml(r.pagina)}</td>
           <td>
             <div class="folio-cell">
@@ -572,6 +998,8 @@ function renderTable() {
               ${curpBadge}
               ${r.tiene_curp_valida ? `<span class="curp-tag">${escapeHtml(r.curp_paciente)}</span>` : ""}
               ${domBadge}
+              ${nnBadgeHtml}
+              ${hashPrevBadge}
             </div>
             <div class="doctor-line">
               <span>Médico: ${escapeHtml(r.medico || "NO REGISTRADO")}</span>
@@ -598,15 +1026,19 @@ function renderTable() {
             <div class="cie-cell">
               <div class="cie-top">
                 <span class="cie-code ${r.requiere_causa_externa ? "stuv" : ""}">${escapeHtml(r.cie10 || "—")}</span>
+                ${multiDxBadgeHtml}
                 ${ceBadge}
                 ${hvBadge}
               </div>
               <div class="cie-desc" title="${escapeHtml(r.descripcion_cie || "")}">${escapeHtml(r.descripcion_cie || "Sin descripción")}</div>
+              ${multiDxChipsHtml}
             </div>
           </td>
           <td>
             <div class="status-stack">
               <span class="badge ${estadoClass}">${escapeHtml(r.estado)}</span>
+              ${dbBadge}
+              ${dbQuickHtml}
               ${errCount ? `<span class="badge badge-err">${errCount} error${errCount > 1 ? "es" : ""}</span>` : ""}
               ${warnCount ? `<span class="badge badge-warn">${warnCount} observación${warnCount > 1 ? "es" : ""}</span>` : ""}
               ${auditBadge}
@@ -695,9 +1127,11 @@ async function handleProcessPdf() {
   try {
     const ses = await apiFetch("/api/upload", { method: "POST", body: formData });
     state.session = ses;
+    state.estadosFoliosDb = ses.estados_folios_db || {};
     state.selectedPatientId = ses.registros[0]?.id || null;
     applyFolioPeriodUI(ses.mes_folio || mesVal, ses.anio_folio || anioVal, true);
     renderAll();
+    scheduleInitialFolioCheck(false);
     showToast(
       `Documento cargado: ${ses.archivo_pdf}`,
       `${ses.total_paginas} página(s) procesadas con prefijo ${ses.mes_folio}${ses.anio_folio}0... desde consecutivo #${ses.consecutivo_inicial}. El folio impreso en el PDF fue descartado.`,
@@ -712,6 +1146,146 @@ async function handleProcessPdf() {
   }
 }
 
+/* CARPETA LOCAL OPCIONAL DE URGENCIAS (Escritorio\PDF_Hojas_Urgencias) */
+async function handleReadUrgenciasFolder() {
+  const errBox = $("loader-error");
+  errBox.classList.add("hidden");
+
+  const mesVal = normalizeMesFolio($("select-mes-folio").value);
+  const anioVal = normalizeAnioFolio($("input-anio-folio").value);
+  if (!mesVal || !anioVal) {
+    errBox.textContent = "Seleccione un Mes (01 a 12) y un Año de 2 dígitos válido (ej. 26 o 25) para construir el folio.";
+    errBox.classList.remove("hidden");
+    return;
+  }
+  applyFolioPeriodUI(mesVal, anioVal, true);
+
+  const folioVal = $("input-folio-inicial").value.trim();
+  const folioNum = Number(folioVal);
+  const folioBox = document.querySelector(".folio-required-box");
+  if (!/^\d{1,4}$/.test(folioVal) || folioNum < 1 || folioNum > 9999) {
+    folioBox.classList.add("shake");
+    errBox.textContent =
+      "Capture obligatoriamente un folio consecutivo inicial válido entre 1 y 9999 antes de leer la carpeta de Urgencias.";
+    errBox.classList.remove("hidden");
+    $("input-folio-inicial").focus();
+    setTimeout(() => folioBox.classList.remove("shake"), 1200);
+    return;
+  }
+
+  const modoDuplicados = $("chk-urgencias-omitir-dup")?.checked ? "omitir" : "marcar";
+  const btn = $("btn-read-urgencias-folder");
+  btn.disabled = true;
+  try {
+    const ses = await apiFetch("/api/urgencias/leer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        folio_inicial: folioNum,
+        mes_folio: mesVal,
+        anio_folio: anioVal,
+        modo_duplicados: modoDuplicados,
+      }),
+    });
+    state.session = ses;
+    state.estadosFoliosDb = ses.estados_folios_db || {};
+    state.selectedPatientId = ses.registros[0]?.id || null;
+    applyFolioPeriodUI(ses.mes_folio || mesVal, ses.anio_folio || anioVal, true);
+    renderAll();
+    scheduleInitialFolioCheck(false);
+
+    const res = ses.resumen_carpeta || {};
+    const banner = $("urgencias-summary-banner");
+    const txt = $("urgencias-summary-text");
+    const extraDup =
+      res.paginas_omitidas_hash > 0
+        ? ` · ${res.paginas_omitidas_hash} omitida(s) por hash_pdf ya registrado en SQLite`
+        : res.paginas_marcadas_hash > 0
+        ? ` · ${res.paginas_marcadas_hash} marcada(s) por coincidencia hash_pdf en SQLite`
+        : "";
+    if (banner && txt) {
+      txt.textContent = `Carpeta Urgencias (${res.ruta || "Escritorio\\PDF_Hojas_Urgencias"}): ${res.archivos_leidos || 0} PDF(s), ${res.paginas_totales || 0} página(s) leídas, ${res.paginas_cargadas || 0} expediente(s) en lote${extraDup}.`;
+      banner.classList.remove("hidden");
+    }
+
+    showToast(
+      `Carpeta de Urgencias leída (${res.archivos_leidos || 0} PDF)`,
+      `${res.paginas_cargadas || 0} expediente(s) cargados de ${res.paginas_totales || 0} página(s)${extraDup}.`,
+      res.paginas_cargadas > 0 ? "ok" : "warn",
+      [],
+      7000
+    );
+    await refreshStatus();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function applyQuickNNProfile(patientId, activar = true, confirmarCampos = null) {
+  const payload = { activar };
+  if (Array.isArray(confirmarCampos)) {
+    payload.confirmar_campos = confirmarCampos;
+  }
+  const data = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/perfil-nn`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  state.session.registros = data.registros;
+  if (data.estados_folios_db) state.estadosFoliosDb = data.estados_folios_db;
+  renderAll();
+  if (Array.isArray(confirmarCampos)) {
+    showToast("Campos NN confirmados", "Se limpiaron las marcas amarillas pendientes de confirmación.", "ok", [], 3800);
+  } else if (activar) {
+    const pend = data.patient?.campos_pendientes_confirmar?.length || 0;
+    showToast(
+      "Perfil rápido Paciente NN activado",
+      `Se prellenaron campos administrativos estándar y se marcaron ${pend} campo(s) en amarillo para confirmar.`,
+      "warn",
+      [],
+      5500
+    );
+  } else {
+    showToast("Perfil NN desactivado", "El expediente volvió a captura ordinaria.", "info", [], 3200);
+  }
+  return data.patient;
+}
+
+async function createNewNNPatient() {
+  const mm = getSelectedMesFolio();
+  const aa = getSelectedAnioFolio();
+  const folioInputVal = Number($("input-folio-inicial")?.value || 0);
+  const payload = { mes_folio: mm, anio_folio: aa };
+  if (!(state.session.registros || []).length && Number.isInteger(folioInputVal) && folioInputVal >= 1 && folioInputVal <= 9999) {
+    payload.consecutivo = folioInputVal;
+  }
+  const data = await apiFetch("/api/session/paciente-nn", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  state.session = data;
+  state.estadosFoliosDb = data.estados_folios_db || {};
+  const created = data.patient;
+  if (created?.id) {
+    state.selectedPatientId = created.id;
+    renderAll();
+    openEditor(created.id);
+    showToast(
+      `Paciente NN agregado · Folio ${created.folio || "—"}`,
+      "Campos administrativos estándar prellenados. Revise y confirme en amarillo los datos pendientes.",
+      "warn",
+      [],
+      6000
+    );
+  } else {
+    renderAll();
+  }
+}
+
 /* ACTUALIZACIÓN Y RENUMERACIÓN EN LOTE */
 async function updatePatientFields(patientId, patch, silent = false) {
   const data = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}`, {
@@ -720,6 +1294,7 @@ async function updatePatientFields(patientId, patch, silent = false) {
     body: JSON.stringify(patch),
   });
   state.session.registros = data.registros;
+  if (data.estados_folios_db) state.estadosFoliosDb = data.estados_folios_db;
   renderAll();
   if (!silent) {
     showToast("Expediente actualizado", `Folio ${data.patient.folio || "—"} guardado localmente.`, "ok", [], 3200);
@@ -744,8 +1319,10 @@ async function resequenceFrom(folioInicial, desdeIndice = 0, mesFolio = null, an
     body: JSON.stringify(payload),
   });
   state.session = ses;
+  if (ses.estados_folios_db) state.estadosFoliosDb = ses.estados_folios_db;
   applyFolioPeriodUI(ses.mes_folio || mm, ses.anio_folio || aa, true);
   renderAll();
+  scheduleInitialFolioCheck(false);
   const detalle = payload.folio_inicial
     ? `Prefijo ${mm}${aa}0... y secuencia desde #${payload.folio_inicial} (página ${desdeIndice + 1} en adelante).`
     : `Prefijo actualizado a ${mm}${aa}0... en los expedientes pendientes de captura.`;
@@ -779,7 +1356,9 @@ async function syncFolioPeriodToSession(includeFolioInicial = false, silent = fa
     body: JSON.stringify(payload),
   });
   state.session = ses;
+  if (ses.estados_folios_db) state.estadosFoliosDb = ses.estados_folios_db;
   renderAll();
+  scheduleInitialFolioCheck(false);
   if (!silent && (ses.registros || []).length > 0) {
     const noLlenados = ses.registros.filter((r) => r.estado !== "Llenado").length;
     showToast(
@@ -857,17 +1436,48 @@ async function auditAllPatients() {
   }
 }
 
-/* CAPTURA ASISTIDA EN SINBA (MICROSOFT EDGE CDP) */
-async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
-  state.busyFillId = patientId;
+/* CAPTURA ASISTIDA EN SINBA (MICROSOFT EDGE CDP MULTI-PESTAÑA) */
+async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omitirVerificacionDuplicado = false) {
+  const patient = getPatientById(patientId);
+  if (!omitirVerificacionDuplicado && patient && !reanudarDesdePaciente) {
+    try {
+      const mm = normalizeMesFolio(patient.mes_folio) || getSelectedMesFolio();
+      const aa = normalizeAnioFolio(patient.anio_folio) || getSelectedAnioFolio();
+      const consec = Number(patient.consecutivo || 0);
+      if (mm && aa && Number.isInteger(consec) && consec >= 1 && consec <= 9999) {
+        const check = await verificarFolioEnServidor(mm, aa, consec, true);
+        if (check && check.ocupado) {
+          openDupFolioModal(patientId, reanudarDesdePaciente, check);
+          return;
+        }
+      }
+    } catch {
+      // Si falla la consulta preventiva, no bloquear captura legítima
+    }
+  }
+
+  const targetIdElegido = state.featureMultiPestana
+    ? ($("select-sinba-tab")?.value || state.selectedTargetId || "").trim() || null
+    : null;
+
+  state.busyFillIds.add(patientId);
+  if (targetIdElegido) {
+    state.sinbaTabs = state.sinbaTabs.map((t) =>
+      t.target_id === targetIdElegido
+        ? { ...t, ocupada: true, estado: "capturando", folio_activo: patient?.folio || "" }
+        : t
+    );
+    renderSinbaTabsSelector();
+  }
   renderTable();
+
   const btnEdFill = $("btn-editor-fill");
   const btnEdResume = $("btn-editor-resume");
-  if (btnEdFill) {
+  if (btnEdFill && state.editingPatientId === patientId) {
     btnEdFill.disabled = true;
     btnEdFill.innerHTML = `${svgIcon("icon-play")}<span>${reanudarDesdePaciente ? "Reanudando..." : "Capturando en SINBA..."}</span>`;
   }
-  if (btnEdResume) btnEdResume.disabled = true;
+  if (btnEdResume && state.editingPatientId === patientId) btnEdResume.disabled = true;
 
   const forzarProfesional = $("chk-force-prof").checked;
   const incluirPaciente = $("chk-include-patient").checked;
@@ -875,24 +1485,32 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
     ? `/api/patients/${encodeURIComponent(patientId)}/resume`
     : `/api/patients/${encodeURIComponent(patientId)}/fill`;
 
+  const payload = {
+    forzar_profesional: forzarProfesional,
+    incluir_paciente: incluirPaciente,
+    reanudar_desde_paciente: reanudarDesdePaciente,
+  };
+  if (targetIdElegido) {
+    payload.target_id = targetIdElegido;
+  }
+
   try {
     const data = await apiFetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        forzar_profesional: forzarProfesional,
-        incluir_paciente: incluirPaciente,
-        reanudar_desde_paciente: reanudarDesdePaciente,
-      }),
+      body: JSON.stringify(payload),
     });
     state.session.registros = data.registros;
+    if (data.estados_folios_db) state.estadosFoliosDb = data.estados_folios_db;
     state.selectedPatientId = patientId;
     renderAll();
+    scheduleInitialFolioCheck(false);
 
     const r = data.resultado;
+    const pestLbl = state.featureMultiPestana ? data.indice_visual || r.indice_visual || "SINBA" : "SINBA";
     if (data.pausado_en_paciente) {
       showToast(
-        "Captura detenida en Paciente · Requiere revisión manual",
+        `Captura detenida en Paciente (${pestLbl}) · Revisión manual`,
         r.motivo_pausa || r.mensaje,
         "warn",
         r.campos_faltantes || [],
@@ -900,7 +1518,7 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
       );
     } else {
       showToast(
-        `Folio ${r.folio_aplicado} capturado en SINBA (sin guardar)`,
+        `Folio ${r.folio_aplicado} capturado en ${pestLbl} (sin guardar)`,
         `Paciente: ${r.paciente_cabecera || r.paciente_detalle || "Omitido"} · Profesional: ${r.profesional_cabecera || r.profesional_detalle} · Detenido antes de #bt_guardar.`,
         r.revision_manual && r.revision_manual.length ? "warn" : "ok",
         r.revision_manual || [],
@@ -908,15 +1526,54 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
       );
     }
   } catch (err) {
-    showToast("Error durante la captura en SINBA", err.message, "err", [], 9000);
+    const isBusyConflict = /ocupada|captura en curso|en paralelo|cerrada/i.test(err.message || "");
+    showToast(
+      isBusyConflict ? "Pestaña SINBA ocupada o no disponible" : "Error durante la captura en SINBA",
+      err.message,
+      isBusyConflict ? "warn" : "err",
+      [],
+      9000
+    );
   } finally {
-    state.busyFillId = null;
-    if (btnEdFill) {
+    state.busyFillIds.delete(patientId);
+    if (btnEdFill && state.editingPatientId === patientId) {
       btnEdFill.disabled = false;
       btnEdFill.innerHTML = `${svgIcon("icon-play")}<span>Iniciar captura en SINBA</span>`;
     }
-    if (btnEdResume) btnEdResume.disabled = false;
+    if (btnEdResume && state.editingPatientId === patientId) btnEdResume.disabled = false;
+    await refreshSinbaTabs(false);
     renderTable();
+  }
+}
+
+function updateEditorMultiDxUI() {
+  const principalCode = sanitizeStr($("ed-cie10")?.value || "", 16).toUpperCase();
+  const codes = [];
+  if (principalCode) codes.push(principalCode);
+  for (let i = 2; i <= 5; i++) {
+    const c = sanitizeStr($(`ed-dx${i}-code`)?.value || "", 16).toUpperCase();
+    if (c && !codes.includes(c)) codes.push(c);
+  }
+  const total = codes.length;
+  const banner = $("ed-multi-dx-banner");
+  const box = $("ed-secondary-dx-box");
+  const countBadge = $("ed-dx-count-badge");
+  if (countBadge) {
+    countBadge.textContent = `${total} / 5`;
+    countBadge.className = `badge mono ${total > 1 ? "badge-multi-dx" : "badge-neutral"}`;
+  }
+  if (box) {
+    box.classList.toggle("has-multiple", total > 1);
+  }
+  if (banner) {
+    if (total > 1) {
+      $("ed-multi-dx-title").textContent = `Alerta clínica: ${total} diagnósticos CIE-10 detectados (${codes.join(", ")})`;
+      $("ed-multi-dx-detail").textContent =
+        "SINBA solo prellena automáticamente el diagnóstico principal. Capture los diagnósticos adicionales (#2 a #5) manualmente antes de guardar.";
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
   }
 }
 
@@ -924,6 +1581,44 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false) {
 function populateEditor(p) {
   $("editor-title").textContent = `Expediente página ${p.pagina} · Folio ${p.folio || "—"}`;
   $("editor-subtitle").textContent = `${p.paciente || "SIN NOMBRE"} · ${p.archivo_pdf || ""}`;
+
+  // Perfil rápido Paciente NN / Desconocido y resaltado amarillo de campos pendientes
+  const nnBar = $("editor-nn-bar");
+  const nnBadge = $("ed-nn-badge");
+  const nnMeta = $("ed-nn-meta");
+  const btnApplyNN = $("btn-ed-apply-nn");
+  const btnConfirmNN = $("btn-ed-confirm-nn");
+  const btnClearNN = $("btn-ed-clear-nn");
+  const pendSet = new Set(Array.isArray(p.campos_pendientes_confirmar) ? p.campos_pendientes_confirmar : []);
+
+  if (nnBar) {
+    nnBar.classList.toggle("active", Boolean(p.es_paciente_desconocido));
+    if (p.es_paciente_desconocido) {
+      nnBadge.className = "badge badge-warn";
+      nnBadge.textContent = pendSet.size
+        ? `Paciente NN activo · ${pendSet.size} campo(s) por confirmar`
+        : "Paciente NN activo · Campos confirmados";
+      nnMeta.textContent = pendSet.size
+        ? "Los campos resaltados en amarillo fueron prellenados o están vacíos y requieren confirmación humana antes de guardar en SINBA."
+        : "Todos los campos administrativos marcados fueron confirmados por el operador.";
+      if (btnApplyNN) btnApplyNN.classList.toggle("hidden", pendSet.size > 0);
+      if (btnConfirmNN) btnConfirmNN.classList.toggle("hidden", pendSet.size === 0);
+      if (btnClearNN) btnClearNN.classList.remove("hidden");
+    } else {
+      nnBadge.className = p.posible_paciente_nn ? "badge badge-warn" : "badge badge-neutral";
+      nnBadge.textContent = p.posible_paciente_nn ? "Posible Paciente NN detectado" : "Caso especial · Paciente NN";
+      nnMeta.textContent =
+        "Prellene campos administrativos estándar para pacientes desconocidos o inconscientes y resalte en amarillo lo pendiente de confirmar.";
+      if (btnApplyNN) btnApplyNN.classList.remove("hidden");
+      if (btnConfirmNN) btnConfirmNN.classList.add("hidden");
+      if (btnClearNN) btnClearNN.classList.add("hidden");
+    }
+  }
+
+  document.querySelectorAll("#editor-form [data-nn-field]").forEach((fg) => {
+    const key = fg.dataset.nnField;
+    fg.classList.toggle("field-pending-confirm", Boolean(p.es_paciente_desconocido && pendSet.has(key)));
+  });
 
   $("ed-consecutivo").value = p.consecutivo || "";
   $("ed-folio").value = p.folio || "";
@@ -989,6 +1684,16 @@ function populateEditor(p) {
 
   $("ed-cie10").value = p.cie10 || "";
   $("ed-descripcion-cie").value = p.descripcion_cie || "";
+  const diagsSec = Array.isArray(p.diagnosticos) ? p.diagnosticos.slice(1, 5) : [];
+  for (let i = 0; i < 4; i++) {
+    const num = i + 2;
+    const item = diagsSec[i] || {};
+    const codeEl = $(`ed-dx${num}-code`);
+    const descEl = $(`ed-dx${num}-desc`);
+    if (codeEl) codeEl.value = item.codigo || "";
+    if (descEl) descEl.value = item.descripcion || "";
+  }
+  updateEditorMultiDxUI();
   $("ed-hoja-violencia").value = p.hoja_violencia_lesion || "NO";
   $("ed-causa-pdf").value = p.causa_externa_pdf || "";
 
@@ -1030,6 +1735,27 @@ function populateEditor(p) {
   } else {
     pauseBox.classList.add("hidden");
     btnEdResume.classList.add("hidden");
+  }
+
+  // Barra de control operativo de folio en SQLite
+  const folioDbBar = $("editor-folio-db-bar");
+  const edDbBadge = $("ed-folio-db-badge");
+  const edDbMeta = $("ed-folio-db-meta");
+  if (folioDbBar) {
+    folioDbBar.classList.remove("hidden");
+    const dbRec = state.estadosFoliosDb[p.folio] || null;
+    if (dbRec) {
+      const cls =
+        dbRec.estado === "CONFIRMADO" ? "badge-done" : dbRec.estado === "OMITIDO" ? "badge-warn" : "badge-navy";
+      edDbBadge.className = `badge ${cls}`;
+      edDbBadge.textContent = `Historial SQLite: ${dbRec.estado}`;
+      const pestTxt = dbRec.pestana_edge ? ` · ${dbRec.pestana_edge}` : "";
+      edDbMeta.textContent = `Folio ${dbRec.folio} · Creado ${dbRec.creado_en}${dbRec.actualizado_en !== dbRec.creado_en ? ` · Actualizado ${dbRec.actualizado_en}` : ""}${pestTxt}`;
+    } else {
+      edDbBadge.className = "badge badge-neutral";
+      edDbBadge.textContent = "Folio sin registro previo";
+      edDbMeta.textContent = `Disponible en historial local (${state.dbArchivo}). Al iniciar captura se registrará como PRELLENADO.`;
+    }
   }
 
   // Alertas de validación
@@ -1110,8 +1836,23 @@ function closeEditor() {
 }
 
 function collectEditorPayload() {
-  const cie = sanitizeStr($("ed-cie10").value, 16).toUpperCase();
+  const cie = sanitizeStr($("ed-cie10").value, 16).toUpperCase().replace(/\./g, "");
+  const descCie = sanitizeStr($("ed-descripcion-cie").value, 350).toUpperCase();
   const esStuv = /^[STUV]/.test(cie);
+  const diagnosticos = [];
+  const vistosCie = new Set();
+  if (cie) {
+    diagnosticos.push({ codigo: cie, descripcion: descCie, principal: true });
+    vistosCie.add(cie);
+  }
+  for (let i = 2; i <= 5; i++) {
+    const c = sanitizeStr($(`ed-dx${i}-code`)?.value || "", 16).toUpperCase().replace(/\./g, "");
+    const d = sanitizeStr($(`ed-dx${i}-desc`)?.value || "", 350).toUpperCase();
+    if (c && !vistosCie.has(c)) {
+      diagnosticos.push({ codigo: c, descripcion: d, principal: diagnosticos.length === 0 });
+      vistosCie.add(c);
+    }
+  }
   return {
     consecutivo: Number($("ed-consecutivo").value || 0),
     estado: sanitizeStr($("ed-estado").value, 40),
@@ -1150,7 +1891,8 @@ function collectEditorPayload() {
     indigena: sanitizeStr($("ed-indigena").value, 50),
     afromexicano: sanitizeStr($("ed-afromexicano").value, 50),
     cie10: cie,
-    descripcion_cie: sanitizeStr($("ed-descripcion-cie").value, 350).toUpperCase(),
+    descripcion_cie: descCie,
+    diagnosticos,
     hoja_violencia_lesion: sanitizeStr($("ed-hoja-violencia").value, 10).toUpperCase(),
     causa_externa_pdf: sanitizeStr($("ed-causa-pdf").value, 300).toUpperCase(),
     causa_externa: esStuv
@@ -1304,9 +2046,79 @@ function checkFirstUseTerms() {
   }
 }
 
+/* VACIADO DE LOTE Y OFERTA DE LIMPIEZA DE CARPETA URGENCIAS */
+async function openClearBatchModal() {
+  const box = $("clear-batch-urgencias-box");
+  const chk = $("chk-clear-urgencias-folder");
+  const lbl = $("clear-batch-urgencias-label");
+  if (chk) chk.checked = false;
+  if (box) box.classList.add("hidden");
+
+  try {
+    const info = await apiFetch("/api/urgencias/carpeta");
+    renderUrgenciasFolderBadge(info);
+    if (info.total_archivos > 0 && box && lbl) {
+      lbl.textContent = `Vaciar también ${info.total_archivos} archivo(s) PDF de ${info.ruta || "Escritorio\\PDF_Hojas_Urgencias"}`;
+      box.classList.remove("hidden");
+    }
+  } catch {}
+  $("clear-batch-backdrop").classList.remove("hidden");
+}
+
+function closeClearBatchModal() {
+  $("clear-batch-backdrop").classList.add("hidden");
+}
+
+async function confirmClearBatch() {
+  const vaciarCarpeta = Boolean($("chk-clear-urgencias-folder")?.checked);
+  const btn = $("btn-confirm-clear-batch");
+  if (btn) btn.disabled = true;
+  try {
+    const qs = vaciarCarpeta ? "?vaciar_carpeta_urgencias=true" : "";
+    const ses = await apiFetch(`/api/session${qs}`, { method: "DELETE" });
+    state.session = ses;
+    state.estadosFoliosDb = ses.estados_folios_db || {};
+    state.selectedPatientId = null;
+    closeEditor();
+    closeClearBatchModal();
+    $("urgencias-summary-banner")?.classList.add("hidden");
+    renderAll();
+
+    const extra = ses.carpeta_urgencias_vaciada
+      ? ` Además se eliminaron ${ses.carpeta_urgencias_vaciada.eliminados || 0} PDF(s) de PDF_Hojas_Urgencias.`
+      : "";
+    showToast(
+      "Lote vaciado",
+      `La sesión quedó limpia para procesar un nuevo documento PDF.${extra}`,
+      "info",
+      [],
+      4500
+    );
+    await refreshStatus();
+  } catch (err) {
+    showToast("Error al vaciar el lote", err.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* FINALIZACIÓN SEGURA DE SESIÓN */
-function openExitModal() {
+async function openExitModal() {
+  const box = $("exit-urgencias-box");
+  const chk = $("chk-exit-clear-urgencias");
+  const lbl = $("exit-urgencias-label");
+  if (chk) chk.checked = false;
+  if (box) box.classList.add("hidden");
   $("exit-backdrop").classList.remove("hidden");
+
+  try {
+    const info = await apiFetch("/api/urgencias/carpeta");
+    renderUrgenciasFolderBadge(info);
+    if (info.total_archivos > 0 && box && lbl) {
+      lbl.textContent = `Vaciar también ${info.total_archivos} archivo(s) PDF de ${info.ruta || "Escritorio\\PDF_Hojas_Urgencias"} al salir`;
+      box.classList.remove("hidden");
+    }
+  } catch {}
 }
 
 function closeExitModal() {
@@ -1316,21 +2128,27 @@ function closeExitModal() {
 async function confirmShutdownSession() {
   const btnConfirm = $("btn-confirm-exit");
   const btnCancel = $("btn-cancel-exit");
+  const vaciarCarpeta = Boolean($("chk-exit-clear-urgencias")?.checked);
   btnConfirm.disabled = true;
   btnCancel.disabled = true;
 
   closeExitModal();
   const overlay = $("restart-overlay");
   $("restart-title").textContent = "Finalizando sesión...";
-  $("restart-msg").textContent =
-    "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local de forma segura.";
+  $("restart-msg").textContent = vaciarCarpeta
+    ? "Vaciando PDFs de PDF_Hojas_Urgencias, cerrando Microsoft Edge y deteniendo el servicio local de forma segura."
+    : "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local de forma segura.";
   overlay.classList.remove("hidden");
 
   try {
     await apiFetch("/api/system/shutdown", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cerrar_edge: true, detener_servidor: true }),
+      body: JSON.stringify({
+        cerrar_edge: true,
+        detener_servidor: true,
+        vaciar_carpeta_urgencias: vaciarCarpeta,
+      }),
     });
   } catch {
     // Si el servidor concluyó la conexión al instante, continuar con el cierre de pestaña
@@ -1349,7 +2167,10 @@ async function confirmShutdownSession() {
 
 /* REGISTRO DE EVENTOS */
 function initEvents() {
-  $("input-folio-inicial").addEventListener("input", updateFolioInitialPreview);
+  $("input-folio-inicial").addEventListener("input", () => {
+    updateFolioInitialPreview();
+    scheduleInitialFolioCheck(true);
+  });
   $("input-folio-inicial").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (state.session.registros || []).length > 0) {
       e.preventDefault();
@@ -1358,6 +2179,7 @@ function initEvents() {
   });
 
   $("select-mes-folio").addEventListener("change", () => {
+    scheduleInitialFolioCheck(true);
     syncFolioPeriodToSession(false, false).catch((err) => showToast("Error al recalcular folios", err.message, "err"));
   });
 
@@ -1367,6 +2189,7 @@ function initEvents() {
       $("input-anio-folio").value = raw.slice(-2);
     }
     updateFolioInitialPreview();
+    scheduleInitialFolioCheck(false);
   });
 
   $("input-anio-folio").addEventListener("change", () => {
@@ -1377,7 +2200,97 @@ function initEvents() {
       return;
     }
     $("input-anio-folio").value = aa;
+    scheduleInitialFolioCheck(true);
     syncFolioPeriodToSession(false, false).catch((err) => showToast("Error al recalcular folios", err.message, "err"));
+  });
+
+  // Salto de un clic al siguiente folio disponible desde alerta en tarjeta de carga
+  $("btn-jump-next-folio").addEventListener("click", async () => {
+    const chk = state.lastFolioCheck;
+    if (!chk || !chk.siguiente_consecutivo) return;
+    $("input-folio-inicial").value = String(chk.siguiente_consecutivo);
+    updateFolioInitialPreview();
+    renderInitialFolioDuplicateBanner(null);
+    if ((state.session.registros || []).length > 0) {
+      try {
+        await syncFolioPeriodToSession(true, false);
+      } catch (err) {
+        showToast("Error al aplicar el siguiente folio", err.message, "err");
+      }
+    } else {
+      showToast(
+        "Siguiente folio disponible aplicado",
+        `Consecutivo actualizado a #${chk.siguiente_consecutivo} (${chk.siguiente_folio}).`,
+        "ok",
+        [],
+        3500
+      );
+    }
+    await checkInitialFolioDuplicate(false);
+  });
+
+  // Modal preventivo de folio duplicado antes de capturar
+  $("btn-close-dup-modal").addEventListener("click", closeDupFolioModal);
+  $("btn-dup-cancel").addEventListener("click", closeDupFolioModal);
+  $("dup-folio-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("dup-folio-backdrop")) closeDupFolioModal();
+  });
+  $("btn-dup-proceed-anyway").addEventListener("click", async () => {
+    const ctx = state.pendingDupContext;
+    closeDupFolioModal();
+    if (ctx) {
+      await fillPatientInEdge(ctx.patientId, ctx.reanudarDesdePaciente, true);
+    }
+  });
+  $("btn-dup-jump-folio").addEventListener("click", async () => {
+    const ctx = state.pendingDupContext;
+    if (!ctx || !ctx.check?.siguiente_consecutivo) return;
+    const nextConsec = ctx.check.siguiente_consecutivo;
+    const nextFolio = ctx.check.siguiente_folio;
+    closeDupFolioModal();
+    try {
+      await updatePatientFields(ctx.patientId, { consecutivo: nextConsec }, true);
+      showToast(
+        `Folio actualizado a ${nextFolio}`,
+        `Se asignó el siguiente consecutivo disponible (#${nextConsec}). Ahora puede iniciar la captura en SINBA.`,
+        "ok",
+        [],
+        5000
+      );
+    } catch (err) {
+      showToast("Error al actualizar el folio", err.message, "err");
+    }
+  });
+
+  // Bitácora técnica local
+  $("btn-open-bitacora").addEventListener("click", () => {
+    $("bitacora-backdrop").classList.remove("hidden");
+    loadBitacoraModal();
+  });
+  $("btn-refresh-bitacora").addEventListener("click", loadBitacoraModal);
+  $("btn-close-bitacora").addEventListener("click", () => $("bitacora-backdrop").classList.add("hidden"));
+  $("bitacora-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("bitacora-backdrop")) $("bitacora-backdrop").classList.add("hidden");
+  });
+
+  // Botones de estado operativo SQLite dentro del editor
+  $("btn-ed-mark-confirmado").addEventListener("click", async () => {
+    const p = getPatientById(state.editingPatientId);
+    if (!p) return;
+    try {
+      await registrarEstadoFolioSQLite(p, "CONFIRMADO");
+    } catch (err) {
+      showToast("Error al confirmar folio", err.message, "err");
+    }
+  });
+  $("btn-ed-mark-omitido").addEventListener("click", async () => {
+    const p = getPatientById(state.editingPatientId);
+    if (!p) return;
+    try {
+      await registrarEstadoFolioSQLite(p, "OMITIDO");
+    } catch (err) {
+      showToast("Error al omitir folio", err.message, "err");
+    }
   });
 
   $("btn-apply-folio-config").addEventListener("click", () => {
@@ -1416,7 +2329,14 @@ function initEvents() {
     );
   });
 
-  // Modal de finalización de sesión
+  // Modal de vaciado de lote y finalización de sesión
+  $("btn-close-clear-batch").addEventListener("click", closeClearBatchModal);
+  $("btn-cancel-clear-batch").addEventListener("click", closeClearBatchModal);
+  $("clear-batch-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("clear-batch-backdrop")) closeClearBatchModal();
+  });
+  $("btn-confirm-clear-batch").addEventListener("click", confirmClearBatch);
+
   $("btn-open-exit").addEventListener("click", openExitModal);
   $("btn-close-exit").addEventListener("click", closeExitModal);
   $("btn-cancel-exit").addEventListener("click", closeExitModal);
@@ -1427,7 +2347,10 @@ function initEvents() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (!$("clear-batch-backdrop").classList.contains("hidden")) closeClearBatchModal();
     if (!$("exit-backdrop").classList.contains("hidden")) closeExitModal();
+    if (!$("dup-folio-backdrop").classList.contains("hidden")) closeDupFolioModal();
+    if (!$("bitacora-backdrop").classList.contains("hidden")) $("bitacora-backdrop").classList.add("hidden");
     if (!$("reglas-backdrop").classList.contains("hidden")) $("reglas-backdrop").classList.add("hidden");
     if (!$("updates-backdrop").classList.contains("hidden")) $("updates-backdrop").classList.add("hidden");
     if (!$("terminos-backdrop").classList.contains("hidden")) closeTermsModal();
@@ -1475,6 +2398,50 @@ function initEvents() {
   });
 
   $("btn-process-pdf").addEventListener("click", handleProcessPdf);
+  $("btn-read-urgencias-folder").addEventListener("click", handleReadUrgenciasFolder);
+  $("btn-dismiss-urgencias-summary").addEventListener("click", () => {
+    $("urgencias-summary-banner").classList.add("hidden");
+  });
+  $("btn-new-nn-patient").addEventListener("click", () => {
+    createNewNNPatient().catch((err) => showToast("Error al crear Paciente NN", err.message, "err"));
+  });
+
+  // Botones de perfil rápido Paciente NN dentro del editor
+  $("btn-ed-apply-nn").addEventListener("click", async () => {
+    if (!state.editingPatientId) return;
+    try {
+      await applyQuickNNProfile(state.editingPatientId, true);
+    } catch (err) {
+      showToast("Error al aplicar perfil NN", err.message, "err");
+    }
+  });
+  $("btn-ed-confirm-nn").addEventListener("click", async () => {
+    const p = getPatientById(state.editingPatientId);
+    if (!p) return;
+    try {
+      await updatePatientFields(p.id, collectEditorPayload(), true);
+      await applyQuickNNProfile(p.id, true, p.campos_pendientes_confirmar || []);
+    } catch (err) {
+      showToast("Error al confirmar campos NN", err.message, "err");
+    }
+  });
+  $("btn-ed-clear-nn").addEventListener("click", async () => {
+    if (!state.editingPatientId) return;
+    try {
+      await applyQuickNNProfile(state.editingPatientId, false);
+    } catch (err) {
+      showToast("Error al desactivar perfil NN", err.message, "err");
+    }
+  });
+
+  // Selector de pestaña SINBA destino
+  $("select-sinba-tab").addEventListener("change", (e) => {
+    state.selectedTargetId = e.target.value || "";
+    updateSelectedTabStatusPill();
+  });
+  $("btn-refresh-tabs").addEventListener("click", () => {
+    refreshSinbaTabs(true);
+  });
 
   // Controles de barra superior
   $("btn-refresh-status").addEventListener("click", refreshStatus);
@@ -1575,13 +2542,11 @@ function initEvents() {
   $("btn-audit-all").addEventListener("click", auditAllPatients);
 
   $("btn-clear-session").addEventListener("click", async () => {
-    if (!state.session.registros.length) return;
-    const ses = await apiFetch("/api/session", { method: "DELETE" });
-    state.session = ses;
-    state.selectedPatientId = null;
-    closeEditor();
-    renderAll();
-    showToast("Lote vaciado", "La sesión quedó limpia para procesar un nuevo documento PDF.", "info", [], 3000);
+    if (!state.session.registros.length && !(state.carpetaUrgencias.total_archivos > 0)) {
+      showToast("Sin lote activo", "No hay expedientes cargados ni archivos PDF en la carpeta de Urgencias.", "info", [], 3000);
+      return;
+    }
+    await openClearBatchModal();
   });
 
   // Delegación de eventos en tabla
@@ -1596,6 +2561,17 @@ function initEvents() {
       else if (act === "audit") auditSinglePatient(id);
       else if (act === "fill") fillPatientInEdge(id, false);
       else if (act === "resume") fillPatientInEdge(id, true);
+      else if (act === "folio-confirm") {
+        const p = getPatientById(id);
+        if (p) registrarEstadoFolioSQLite(p, "CONFIRMADO").catch((err) => showToast("Error al confirmar folio", err.message, "err"));
+      } else if (act === "folio-omit") {
+        const p = getPatientById(id);
+        if (p) registrarEstadoFolioSQLite(p, "OMITIDO").catch((err) => showToast("Error al omitir folio", err.message, "err"));
+      } else if (act === "apply-nn") {
+        applyQuickNNProfile(id, true)
+          .then(() => openEditor(id))
+          .catch((err) => showToast("Error al aplicar perfil NN", err.message, "err"));
+      }
       return;
     }
 
@@ -1684,7 +2660,13 @@ function initEvents() {
       ceBox.classList.remove("active");
       $("ed-ce-status").textContent = "Causa Externa NO aplicable (CIE-10 fuera de S, T, U, V — permanecerá vacía)";
     }
+    updateEditorMultiDxUI();
   });
+
+  for (let i = 2; i <= 5; i++) {
+    const el = $(`ed-dx${i}-code`);
+    if (el) el.addEventListener("input", updateEditorMultiDxUI);
+  }
 
   $("btn-editor-save").addEventListener("click", async () => {
     if (!state.editingPatientId) return;
@@ -1803,10 +2785,8 @@ async function checkForUpdates(manual = false) {
   try {
     const info = await apiFetch(`/api/system/version${manual ? "?force=true" : ""}`);
     state.updateInfo = info;
-    const verTxt = `v${info.version_local || "1.2.0"}`;
-    $("version-pill-text").textContent = verTxt;
-    const footerVer = $("footer-version");
-    if (footerVer) footerVer.textContent = verTxt;
+    syncBuildChannelUI(info.version_local || "1.3.0", info.canal || "");
+    const verTxt = `v${info.version_local || "1.3.0"}`;
 
     const pillBtn = $("btn-open-updates");
     const banner = $("update-banner");
@@ -1911,6 +2891,7 @@ function syncTopbarHeightVar() {
 (async function bootstrap() {
   initTheme();
   syncTopbarHeightVar();
+  syncMultiTabVisibility();
   initFolioPeriod();
   initEvents();
   checkFirstUseTerms();

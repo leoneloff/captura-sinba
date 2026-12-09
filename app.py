@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import ctypes
 from datetime import datetime
 import io
 import ipaddress
@@ -19,18 +20,20 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 import zipfile
 
 import aiohttp
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+import pymupdf
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+import folio_db
 import llenar_sinba
 import ollama_service
 import pdf_parser
@@ -47,6 +50,8 @@ ARCHIVOS_EXCLUIDOS_UPDATE = {
     "expediente_actual.json",
     "lote_listo.json",
     "config_actualizacion.json",
+    "historial_folios.db",
+    "historial_folios_beta.db",
     ".env",
 }
 CARPETAS_EXCLUIDAS_UPDATE = {
@@ -69,12 +74,18 @@ EXTS_STATIC_PERMITIDAS = {".html", ".css", ".js", ".svg", ".ico", ".png", ".json
 RESTART_EXIT_CODE = 42
 SHUTDOWN_EXIT_CODE = 43
 
+# Banderas de características de producción
+FEATURE_MULTI_PESTANA = False
+
 # Límites de seguridad y validación
 MAX_FOLIO = 9999
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ZIP_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 MB (anti zip-bomb)
 MAX_ZIP_FILES = 500
+MAX_ARCHIVOS_CARPETA_URGENCIAS = 200
+MAX_PAGINAS_CARPETA_URGENCIAS = 400
+NOMBRE_CARPETA_URGENCIAS = "PDF_Hojas_Urgencias"
 PDF_MAGIC = b"%PDF-"
 
 # Timeouts acotados para estabilidad Edge CDP
@@ -113,7 +124,6 @@ BLOCKED_NETWORKS = (
 )
 
 _SESSION_LOCK = asyncio.Lock()
-_EDGE_FILL_LOCK = asyncio.Lock()
 _SHUTDOWN_LOCK = asyncio.Lock()
 _shutdown_in_progress = False
 _server_ref: Any = None
@@ -121,14 +131,18 @@ _exit_code_override: int | None = None
 
 
 def _leer_version_local() -> dict[str, Any]:
-    default = {"version": "1.2.0", "fecha": "", "notas": ""}
+    default = {"version": "1.3.0", "canal": "estable", "fecha": "", "notas": ""}
     if not VERSION_PATH.exists():
         return default
     try:
         data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            ver = str(data.get("version") or "1.3.0").strip()
+            canal_raw = str(data.get("canal") or "").strip().lower()
+            canal = canal_raw if canal_raw in ("beta", "estable") else ("beta" if "beta" in ver.lower() else "estable")
             return {
-                "version": str(data.get("version") or "1.2.0").strip(),
+                "version": ver,
+                "canal": canal,
                 "fecha": str(data.get("fecha") or "").strip(),
                 "notas": str(data.get("notas") or "").strip(),
             }
@@ -137,8 +151,41 @@ def _leer_version_local() -> dict[str, Any]:
     return default
 
 
+def _obtener_escritorio_usuario() -> Path:
+    """Resuelve la carpeta Escritorio real del usuario en Windows (compatible con OneDrive)."""
+    if sys.platform == "win32":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_DESKTOPDIRECTORY = 0x0010
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+                ruta_win = Path(buf.value)
+                if ruta_win.exists():
+                    return ruta_win
+        except Exception:
+            pass
+    for candidato in (Path.home() / "Desktop", Path.home() / "Escritorio"):
+        if candidato.exists():
+            return candidato
+    return Path.home() / "Desktop"
+
+
+def _obtener_carpeta_urgencias(crear: bool = True) -> Path:
+    """Devuelve Escritorio\\PDF_Hojas_Urgencias (o SINBA_URGENCIAS_DIR en pruebas) y la crea si falta."""
+    override = (os.environ.get("SINBA_URGENCIAS_DIR") or "").strip()
+    ruta = Path(override).resolve() if override else (_obtener_escritorio_usuario() / NOMBRE_CARPETA_URGENCIAS)
+    if crear:
+        ruta.mkdir(parents=True, exist_ok=True)
+    return ruta
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    # Inicializar base SQLite operativa local (WAL, aislada por canal) y carpeta opcional de Urgencias
+    await asyncio.to_thread(folio_db.get_db)
+    try:
+        await asyncio.to_thread(_obtener_carpeta_urgencias, True)
+    except Exception:
+        pass
     yield
     # Asegurar persistencia limpia de buffers al terminar el ciclo de vida
     try:
@@ -358,6 +405,8 @@ def _cargar_sesion() -> dict[str, Any]:
                 or "mujer_edad_fertil" not in r
                 or "mes_folio" not in r
                 or "anio_folio" not in r
+                or "diagnosticos" not in r
+                or "es_paciente_desconocido" not in r
                 for r in regs
             ):
                 data["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(regs)
@@ -433,6 +482,51 @@ class ShutdownRequest(BaseModel):
 
     cerrar_edge: bool = True
     detener_servidor: bool = True
+    vaciar_carpeta_urgencias: bool = False
+
+
+class ClearSessionQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vaciar_carpeta_urgencias: bool = False
+
+
+class LeerCarpetaUrgenciasRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    folio_inicial: Annotated[int, Field(ge=1, le=MAX_FOLIO)]
+    mes_folio: Annotated[str | None, Field(default=None, max_length=4)] = None
+    anio_folio: Annotated[str | None, Field(default=None, max_length=4)] = None
+    modo_duplicados: Literal["omitir", "marcar"] = "omitir"
+
+
+class VaciarCarpetaUrgenciasRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmar: bool = True
+
+
+class PerfilNNRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    activar: bool = True
+    confirmar_campos: Annotated[list[Annotated[str, Field(max_length=64)]] | None, Field(default=None, max_length=40)] = None
+
+
+class NuevoPacienteNNRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mes_folio: Annotated[str | None, Field(default=None, max_length=4)] = None
+    anio_folio: Annotated[str | None, Field(default=None, max_length=4)] = None
+    consecutivo: Annotated[int | None, Field(default=None, ge=1, le=MAX_FOLIO)] = None
+
+
+class DiagnosticoItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    codigo: Annotated[str, Field(min_length=1, max_length=16)]
+    descripcion: Annotated[str, Field(default="", max_length=350)] = ""
+    principal: bool = False
 
 
 class AuditRequest(BaseModel):
@@ -447,6 +541,13 @@ class FillRequest(BaseModel):
     forzar_profesional: bool = False
     incluir_paciente: bool = True
     reanudar_desde_paciente: bool = False
+    target_id: Annotated[str | None, Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9_-]{4,128}$")] = None
+
+
+class CapturarRequest(FillRequest):
+    model_config = ConfigDict(extra="forbid")
+
+    patient_id: Annotated[str, Field(min_length=3, max_length=64)]
 
 
 class ChatMessage(BaseModel):
@@ -462,6 +563,34 @@ class ChatRequest(BaseModel):
     messages: Annotated[list[ChatMessage], Field(min_length=1, max_length=30)]
     patient_id: Annotated[str | None, Field(max_length=64)] = None
     model: Annotated[str | None, Field(max_length=120)] = None
+
+
+class FolioVerificarQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mes: Annotated[str, Field(pattern=r"^\d{1,2}$")]
+    anio: Annotated[str, Field(pattern=r"^(\d{2}|20\d{2})$")]
+    consecutivo: Annotated[int, Field(ge=1, le=MAX_FOLIO)]
+    registrar_alerta: bool = False
+
+
+class FolioRegistrarRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mes: Annotated[str, Field(pattern=r"^\d{1,2}$")]
+    anio: Annotated[str, Field(pattern=r"^(\d{2}|20\d{2})$")]
+    consecutivo: Annotated[int, Field(ge=1, le=MAX_FOLIO)]
+    estado: Literal["PRELLENADO", "CONFIRMADO", "OMITIDO"] = "PRELLENADO"
+    hash_pdf: Annotated[str, Field(default="", max_length=16, pattern=r"^[a-fA-F0-9]{0,16}$")]
+    pestana_edge: Annotated[str, Field(default="", max_length=80)]
+    patient_id: Annotated[str | None, Field(default=None, max_length=64)]
+    detalle_operativo: Annotated[str, Field(default="", max_length=160)]
+
+
+class BitacoraQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limite: Annotated[int, Field(default=50, ge=1, le=200)]
 
 
 class PatientPatch(BaseModel):
@@ -496,6 +625,9 @@ class PatientPatch(BaseModel):
     afromexicano: Annotated[str | None, Field(max_length=50)] = None
     cie10: Annotated[str | None, Field(max_length=16)] = None
     descripcion_cie: Annotated[str | None, Field(max_length=350)] = None
+    diagnosticos: Annotated[list[DiagnosticoItem] | None, Field(default=None, max_length=5)] = None
+    es_paciente_desconocido: bool | None = None
+    campos_pendientes_confirmar: Annotated[list[Annotated[str, Field(max_length=64)]] | None, Field(default=None, max_length=40)] = None
     causa_externa_pdf: Annotated[str | None, Field(max_length=300)] = None
     hoja_violencia_lesion: Annotated[str | None, Field(max_length=10)] = None
     estado: Annotated[str | None, Field(max_length=40)] = None
@@ -557,6 +689,15 @@ async def root():
     return FileResponse(str(STATIC_DIR / "index.html"))
 
 
+async def _adjuntar_estados_folios_db(sesion: dict[str, Any]) -> dict[str, Any]:
+    """Enriquece la respuesta de sesión con estados operativos SQLite sin PII."""
+    respuesta = dict(sesion)
+    folios = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
+    estados = await asyncio.to_thread(folio_db.obtener_estados_folios, folios)
+    respuesta["estados_folios_db"] = estados
+    return respuesta
+
+
 @app.get("/api/status")
 async def api_status():
     async def _check_edge_seguro() -> dict[str, Any]:
@@ -584,17 +725,64 @@ async def api_status():
                 "error": str(exc),
             }
 
-    edge, ollama = await asyncio.gather(
+    edge, ollama, db, urg_info = await asyncio.gather(
         _check_edge_seguro(),
         ollama_service.obtener_estado_ollama(),
+        asyncio.to_thread(folio_db.get_db),
+        asyncio.to_thread(_inspeccionar_carpeta_urgencias),
     )
     return {
         "edge": edge,
         "ollama": ollama,
         "catalogos": pdf_parser.CATALOGOS,
         "pdfs_locales": _listar_pdfs_locales(),
-        "captura_en_curso": _EDGE_FILL_LOCK.locked(),
+        "carpeta_urgencias": {
+            "ruta": urg_info["ruta"],
+            "existe": urg_info["existe"],
+            "total_archivos": urg_info["total_archivos"],
+            "total_registrados_db": urg_info["total_registrados_db"],
+        },
+        "captura_en_curso": llenar_sinba.hay_capturas_activas(),
+        "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
+        "pestanas_sinba": edge.get("pestanas_sinba", []) if FEATURE_MULTI_PESTANA else [],
+        "features": {
+            "multi_pestana": FEATURE_MULTI_PESTANA,
+        },
+        "version_info": _leer_version_local(),
+        "folio_db": {
+            "canal": db.canal,
+            "db_archivo": db.db_path.name,
+        },
     }
+
+
+@app.get("/api/edge/pestanas")
+async def api_edge_pestanas():
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(llenar_sinba.listar_pestanas_sinba, llenar_sinba.CDP_URL),
+            timeout=CDP_STATUS_TIMEOUT,
+        )
+    except TimeoutError:
+        return {
+            "conectado": False,
+            "pestanas": [],
+            "total_sinba": 0,
+            "total_pestanas": 0,
+            "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
+            "max_paralelas": llenar_sinba.MAX_CAPTURAS_PARALELAS,
+            "error": "Tiempo de espera agotado al listar pestañas de Microsoft Edge CDP.",
+        }
+    except Exception as exc:
+        return {
+            "conectado": False,
+            "pestanas": [],
+            "total_sinba": 0,
+            "total_pestanas": 0,
+            "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
+            "max_paralelas": llenar_sinba.MAX_CAPTURAS_PARALELAS,
+            "error": str(exc),
+        }
 
 
 @app.post("/api/edge/launch")
@@ -848,13 +1036,11 @@ async def _solicitar_salida_servidor_limpia(
     cerrar_edge: bool = True,
 ) -> None:
     global _exit_code_override
-    # Esperar brevemente si hay una captura Edge en curso (máx. 2.5s)
-    if _EDGE_FILL_LOCK.locked():
-        try:
-            await asyncio.wait_for(_EDGE_FILL_LOCK.acquire(), timeout=2.5)
-            _EDGE_FILL_LOCK.release()
-        except TimeoutError:
-            pass
+    # Esperar brevemente si hay capturas Edge activas en alguna pestaña (máx. 2.5s)
+    for _ in range(10):
+        if not llenar_sinba.hay_capturas_activas():
+            break
+        await asyncio.sleep(0.25)
 
     if cerrar_edge:
         try:
@@ -918,6 +1104,7 @@ async def api_system_version(force: bool = False):
 
     respuesta = {
         "version_local": local_info["version"],
+        "canal": local_info.get("canal", "estable"),
         "fecha_local": local_info["fecha"],
         "notas_local": local_info["notas"],
         "actualizacion_disponible": False,
@@ -1076,6 +1263,13 @@ async def _programar_apagado_completo(
 async def api_system_shutdown(req: ShutdownRequest | None = Body(default=None)):
     global _shutdown_in_progress
     cfg = req or ShutdownRequest()
+    carpeta_vaciada = None
+    if cfg.vaciar_carpeta_urgencias:
+        try:
+            carpeta_vaciada = await asyncio.to_thread(_vaciar_carpeta_urgencias)
+        except Exception as exc:
+            carpeta_vaciada = {"ok": False, "eliminados": 0, "error": str(exc)}
+
     async with _SHUTDOWN_LOCK:
         if not _shutdown_in_progress:
             _shutdown_in_progress = True
@@ -1090,23 +1284,471 @@ async def api_system_shutdown(req: ShutdownRequest | None = Body(default=None)):
         "ok": True,
         "cerrando_edge": bool(cfg.cerrar_edge),
         "deteniendo_servidor": bool(cfg.detener_servidor),
+        "carpeta_urgencias_vaciada": carpeta_vaciada,
         "mensaje": "Finalizando sesión: cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Historial local de folios (SQLite WAL) y bitácora técnica operativa sin PII
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/folios/verificar")
+async def api_folios_verificar(request: Request):
+    try:
+        params = FolioVerificarQuery(**dict(request.query_params))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    mm = _validar_mes_folio_estricto(params.mes, permitir_vacio=False)
+    aa = _validar_anio_folio_estricto(params.anio, permitir_vacio=False)
+    try:
+        return await asyncio.to_thread(
+            folio_db.verificar_folio,
+            mm,
+            aa,
+            params.consecutivo,
+            params.registrar_alerta,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/folios/registrar")
+async def api_folios_registrar(req: FolioRegistrarRequest):
+    mm = _validar_mes_folio_estricto(req.mes, permitir_vacio=False)
+    aa = _validar_anio_folio_estricto(req.anio, permitir_vacio=False)
+
+    hash_pdf = req.hash_pdf
+    pid_validado: str | None = None
+    if req.patient_id:
+        pid_validado = _validar_patient_id(req.patient_id)
+
+    if not hash_pdf:
+        async with _SESSION_LOCK:
+            ses_actual = _cargar_sesion()
+            if pid_validado:
+                for r_act in ses_actual.get("registros", []):
+                    if r_act.get("id") == pid_validado:
+                        hash_pdf = str(r_act.get("hash_pdf") or "")[:16]
+                        break
+            if not hash_pdf:
+                hash_pdf = str(ses_actual.get("hash_pdf") or "")[:16]
+
+    try:
+        res = await asyncio.to_thread(
+            folio_db.registrar_folio,
+            mm,
+            aa,
+            req.consecutivo,
+            req.estado,
+            hash_pdf,
+            req.pestana_edge or "Consola Captura SINBA",
+            req.detalle_operativo,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    estados_db: dict[str, Any] = {}
+    async with _SESSION_LOCK:
+        sesion = _cargar_sesion()
+        if pid_validado:
+            for idx, reg in enumerate(sesion.get("registros", [])):
+                if reg.get("id") == pid_validado:
+                    reg["estado_folio_db"] = req.estado
+                    sesion["registros"][idx] = reg
+                    _guardar_sesion_atomico(sesion)
+                    break
+        folios_lote = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
+    if folios_lote:
+        estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    elif res.get("registro"):
+        estados_db[res["registro"]["folio"]] = res["registro"]
+
+    return {
+        **res,
+        "estados_folios_db": estados_db,
+    }
+
+
+@app.get("/api/bitacora")
+async def api_bitacora(request: Request):
+    try:
+        params = BitacoraQuery(**dict(request.query_params))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    db = await asyncio.to_thread(folio_db.get_db)
+    eventos = await asyncio.to_thread(db.obtener_bitacora_reciente, params.limite)
+    return {
+        "canal": db.canal,
+        "db_archivo": db.db_path.name,
+        "total": len(eventos),
+        "eventos": eventos,
     }
 
 
 @app.get("/api/session")
 async def api_get_session():
     async with _SESSION_LOCK:
-        return _cargar_sesion()
+        sesion = _cargar_sesion()
+    return await _adjuntar_estados_folios_db(sesion)
 
 
 @app.delete("/api/session")
-async def api_clear_session():
+async def api_clear_session(request: Request):
+    try:
+        params = ClearSessionQuery(**dict(request.query_params))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
     async with _SESSION_LOCK:
         actual = _cargar_sesion()
         vacio = _sesion_vacia(actual.get("mes_folio"), actual.get("anio_folio"))
         _guardar_sesion_atomico(vacio)
-        return vacio
+
+    carpeta_vaciada = None
+    if params.vaciar_carpeta_urgencias:
+        carpeta_vaciada = await asyncio.to_thread(_vaciar_carpeta_urgencias)
+
+    resp = await _adjuntar_estados_folios_db(vacio)
+    if carpeta_vaciada is not None:
+        resp["carpeta_urgencias_vaciada"] = carpeta_vaciada
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Carpeta local opcional de Urgencias (Escritorio\PDF_Hojas_Urgencias)
+# ---------------------------------------------------------------------------
+
+
+def _inspeccionar_carpeta_urgencias() -> dict[str, Any]:
+    urg_dir = _obtener_carpeta_urgencias(crear=True)
+    urg_resolved = urg_dir.resolve()
+    archivos_raw: list[dict[str, Any]] = []
+    hashes_consulta: list[str] = []
+
+    candidatos = sorted(urg_dir.glob("*.pdf"), key=lambda x: x.name.lower())[:MAX_ARCHIVOS_CARPETA_URGENCIAS]
+    for p in candidatos:
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            if p.resolve().parent != urg_resolved:
+                continue
+            st = p.stat()
+            if st.st_size <= 0 or st.st_size > MAX_PDF_BYTES:
+                continue
+            contenido = p.read_bytes()
+            if not contenido.startswith(PDF_MAGIC):
+                continue
+            h_archivo = folio_db.calcular_hash_pdf(contenido)
+            hashes_consulta.append(h_archivo)
+            archivos_raw.append(
+                {
+                    "nombre": p.name,
+                    "tamano_kb": round(st.st_size / 1024, 1),
+                    "hash_pdf": h_archivo,
+                }
+            )
+        except Exception:
+            continue
+
+    coincidencias = folio_db.obtener_registros_por_hashes(hashes_consulta) if hashes_consulta else {}
+    archivos_out: list[dict[str, Any]] = []
+    total_registrados = 0
+    for item in archivos_raw:
+        match = coincidencias.get(item["hash_pdf"])
+        ya_reg = match is not None
+        if ya_reg:
+            total_registrados += 1
+        archivos_out.append(
+            {
+                **item,
+                "ya_registrado_db": ya_reg,
+                "folio_previo_db": match["folio"] if match else "",
+                "estado_previo_db": match["estado"] if match else "",
+            }
+        )
+
+    return {
+        "ruta": str(urg_dir),
+        "existe": urg_dir.exists(),
+        "total_archivos": len(archivos_out),
+        "total_registrados_db": total_registrados,
+        "archivos": archivos_out,
+    }
+
+
+def _vaciar_carpeta_urgencias() -> dict[str, Any]:
+    urg_dir = _obtener_carpeta_urgencias(crear=True)
+    urg_resolved = urg_dir.resolve()
+    eliminados = 0
+    errores = 0
+    for p in list(urg_dir.iterdir()):
+        if p.is_symlink() or not p.is_file() or p.suffix.lower() != ".pdf":
+            continue
+        try:
+            if p.resolve().parent != urg_resolved:
+                continue
+            p.unlink()
+            eliminados += 1
+        except OSError:
+            errores += 1
+
+    try:
+        folio_db.registrar_evento_bitacora(
+            "INFO",
+            "CARPETA_URGENCIAS_VACIADA",
+            "",
+            f"Limpieza manual de carpeta PDF_Hojas_Urgencias: {eliminados} archivo(s) PDF eliminado(s), {errores} error(es).",
+        )
+    except Exception:
+        pass
+
+    return {
+        "ok": errores == 0,
+        "ruta": str(urg_dir),
+        "eliminados": eliminados,
+        "errores": errores,
+    }
+
+
+def _leer_carpeta_urgencias_sync(
+    consec_inicial: int,
+    mm_norm: str,
+    aa_norm: str,
+    modo_duplicados: str = "omitir",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    urg_dir = _obtener_carpeta_urgencias(crear=True)
+    urg_resolved = urg_dir.resolve()
+
+    archivos_pdf = [
+        p
+        for p in sorted(urg_dir.glob("*.pdf"), key=lambda x: x.name.lower())[:MAX_ARCHIVOS_CARPETA_URGENCIAS]
+        if not p.is_symlink() and p.is_file() and p.resolve().parent == urg_resolved
+    ]
+    if not archivos_pdf:
+        raise ValueError(
+            f"No se encontraron archivos PDF en '{urg_dir}'. "
+            "Coloque una o varias Hojas Diarias en esa carpeta e intente de nuevo."
+        )
+
+    archivos_validos: list[tuple[str, bytes, str, int]] = []
+    archivos_invalidos: list[str] = []
+    hashes_candidatos: list[str] = []
+    total_paginas_acum = 0
+
+    for ruta_pdf in archivos_pdf:
+        try:
+            st = ruta_pdf.stat()
+            if st.st_size <= 0 or st.st_size > MAX_PDF_BYTES:
+                archivos_invalidos.append(ruta_pdf.name)
+                continue
+            contenido = ruta_pdf.read_bytes()
+            if not contenido.startswith(PDF_MAGIC):
+                archivos_invalidos.append(ruta_pdf.name)
+                continue
+            doc_probe = pymupdf.open(stream=contenido, filetype="pdf")
+            try:
+                num_pags = len(doc_probe)
+            finally:
+                doc_probe.close()
+            if num_pags <= 0:
+                archivos_invalidos.append(ruta_pdf.name)
+                continue
+            if total_paginas_acum + num_pags > MAX_PAGINAS_CARPETA_URGENCIAS:
+                raise ValueError(
+                    f"La carpeta supera el límite operativo de {MAX_PAGINAS_CARPETA_URGENCIAS} páginas por lote."
+                )
+            total_paginas_acum += num_pags
+            h_archivo = folio_db.calcular_hash_pdf(contenido)
+            hashes_candidatos.append(h_archivo)
+            if num_pags > 1:
+                for p_idx in range(1, num_pags + 1):
+                    hashes_candidatos.append(folio_db.calcular_hash_pagina_pdf(h_archivo, p_idx, num_pags))
+            archivos_validos.append((ruta_pdf.name, contenido, h_archivo, num_pags))
+        except ValueError:
+            raise
+        except Exception:
+            archivos_invalidos.append(ruta_pdf.name)
+
+    if not archivos_validos:
+        raise ValueError(
+            f"Ninguno de los archivos en '{urg_dir}' es un documento PDF válido (%PDF-)."
+        )
+
+    coincidencias_db = folio_db.obtener_registros_por_hashes(hashes_candidatos)
+
+    registros: list[dict[str, Any]] = []
+    consec_actual = int(consec_inicial)
+    pagina_global = 0
+    paginas_totales = 0
+    paginas_omitidas_hash = 0
+    paginas_marcadas_hash = 0
+    omitidos_detalle: list[dict[str, Any]] = []
+
+    for nombre_arch, contenido, h_archivo, num_pags in archivos_validos:
+        doc = pymupdf.open(stream=contenido, filetype="pdf")
+        try:
+            for idx in range(len(doc)):
+                paginas_totales += 1
+                num_pag_archivo = idx + 1
+                h_pagina = folio_db.calcular_hash_pagina_pdf(h_archivo, num_pag_archivo, num_pags)
+                match_db = coincidencias_db.get(h_pagina) or coincidencias_db.get(h_archivo)
+
+                if match_db is not None and modo_duplicados == "omitir":
+                    paginas_omitidas_hash += 1
+                    omitidos_detalle.append(
+                        {
+                            "pagina_en_archivo": num_pag_archivo,
+                            "hash_pdf": h_pagina,
+                            "folio_previo_db": match_db["folio"],
+                            "estado_previo_db": match_db["estado"],
+                        }
+                    )
+                    continue
+
+                if consec_actual > MAX_FOLIO:
+                    raise ValueError(
+                        f"La secuencia de folios desde #{consec_inicial} excede el máximo permitido ({MAX_FOLIO})."
+                    )
+
+                pagina_global += 1
+                reg = pdf_parser.extraer_pagina(doc[idx], pagina_global, consec_actual, nombre_arch)
+                reg["pagina_en_archivo"] = num_pag_archivo
+                reg["total_paginas_archivo"] = num_pags
+                reg["hash_pdf"] = h_pagina
+                reg["hash_pdf_archivo"] = h_archivo
+                reg["origen_carpeta_urgencias"] = True
+                if mm_norm:
+                    reg["mes_folio"] = mm_norm
+                if aa_norm:
+                    reg["anio_folio"] = aa_norm
+
+                if match_db is not None and modo_duplicados == "marcar":
+                    paginas_marcadas_hash += 1
+                    reg["ya_registrado_hash_db"] = True
+                    reg["folio_previo_db"] = match_db["folio"]
+                    reg["estado_previo_db"] = match_db["estado"]
+                    reg["estado_folio_db"] = match_db["estado"]
+                    reg["estado"] = "Llenado"
+                    reg["_estado_manual"] = True
+
+                registros.append(reg)
+                consec_actual += 1
+        finally:
+            doc.close()
+
+    registros_validados = pdf_parser.recalcular_duplicados_y_validar_lote(
+        registros,
+        mes_folio=mm_norm or None,
+        anio_folio=aa_norm or None,
+    )
+    mm_sesion, aa_sesion = pdf_parser.resolver_mes_anio_folio(
+        mm_norm or (registros_validados[0].get("mes_folio") if registros_validados else None),
+        aa_norm or (registros_validados[0].get("anio_folio") if registros_validados else None),
+    )
+
+    if len(archivos_validos) == 1:
+        etiqueta_origen = f"{archivos_validos[0][0]} (Carpeta Urgencias)"
+    else:
+        etiqueta_origen = f"Carpeta Urgencias ({len(archivos_validos)} PDFs · {paginas_totales} págs.)"
+
+    sesion = {
+        "archivo_pdf": etiqueta_origen,
+        "consecutivo_inicial": consec_inicial,
+        "mes_folio": mm_sesion,
+        "anio_folio": aa_sesion,
+        "total_paginas": len(registros_validados),
+        "fecha_carga": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "hash_pdf": archivos_validos[0][2] if len(archivos_validos) == 1 else "",
+        "origen_carpeta_urgencias": True,
+        "ruta_carpeta_urgencias": str(urg_dir),
+        "total_archivos_carpeta": len(archivos_validos),
+        "paginas_omitidas_hash": paginas_omitidas_hash,
+        "paginas_marcadas_hash": paginas_marcadas_hash,
+        "registros": registros_validados,
+    }
+    resumen = {
+        "ruta": str(urg_dir),
+        "archivos_leidos": len(archivos_validos),
+        "archivos_invalidos": len(archivos_invalidos),
+        "paginas_totales": paginas_totales,
+        "paginas_cargadas": len(registros_validados),
+        "paginas_omitidas_hash": paginas_omitidas_hash,
+        "paginas_marcadas_hash": paginas_marcadas_hash,
+        "modo_duplicados": modo_duplicados,
+        "omitidos_detalle": omitidos_detalle[:100],
+    }
+    return sesion, resumen
+
+
+@app.get("/api/urgencias/carpeta")
+async def api_urgencias_carpeta():
+    return await asyncio.to_thread(_inspeccionar_carpeta_urgencias)
+
+
+@app.post("/api/urgencias/leer")
+async def api_urgencias_leer(req: LeerCarpetaUrgenciasRequest):
+    mm_norm = _validar_mes_folio_estricto(req.mes_folio, permitir_vacio=True)
+    aa_norm = _validar_anio_folio_estricto(req.anio_folio, permitir_vacio=True)
+    if not mm_norm or not aa_norm:
+        async with _SESSION_LOCK:
+            ses_prev = _cargar_sesion()
+        if not mm_norm:
+            mm_norm = ses_prev.get("mes_folio", "")
+        if not aa_norm:
+            aa_norm = ses_prev.get("anio_folio", "")
+
+    try:
+        sesion, resumen = await asyncio.to_thread(
+            _leer_carpeta_urgencias_sync,
+            req.folio_inicial,
+            mm_norm,
+            aa_norm,
+            req.modo_duplicados,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error al leer carpeta de Urgencias: {exc}") from exc
+
+    async with _SESSION_LOCK:
+        _guardar_sesion_atomico(sesion)
+
+    try:
+        _, _, _, primer_folio = folio_db.construir_folio_operativo(
+            sesion.get("mes_folio") or mm_norm,
+            sesion.get("anio_folio") or aa_norm,
+            req.folio_inicial,
+        )
+        await asyncio.to_thread(
+            folio_db.registrar_evento_bitacora,
+            "WARN" if (resumen["paginas_omitidas_hash"] or resumen["paginas_marcadas_hash"]) else "INFO",
+            "CARPETA_URGENCIAS_LEIDA",
+            primer_folio,
+            (
+                f"Carpeta PDF_Hojas_Urgencias: {resumen['archivos_leidos']} PDF(s), "
+                f"{resumen['paginas_totales']} pág(s) totales, {resumen['paginas_cargadas']} cargadas, "
+                f"{resumen['paginas_omitidas_hash']} omitidas por hash_pdf, "
+                f"{resumen['paginas_marcadas_hash']} marcadas por hash_pdf."
+            ),
+        )
+    except Exception:
+        pass
+
+    resp = await _adjuntar_estados_folios_db(sesion)
+    resp["resumen_carpeta"] = resumen
+    return resp
+
+
+@app.post("/api/urgencias/vaciar")
+async def api_urgencias_vaciar(req: VaciarCarpetaUrgenciasRequest | None = Body(default=None)):
+    cfg = req or VaciarCarpetaUrgenciasRequest()
+    if not cfg.confirmar:
+        raise HTTPException(status_code=400, detail="Se requiere confirmación explícita para vaciar la carpeta de Urgencias.")
+    return await asyncio.to_thread(_vaciar_carpeta_urgencias)
 
 
 @app.post("/api/pdf/parse")
@@ -1153,6 +1795,7 @@ async def api_parse_pdf(
     else:
         raise HTTPException(status_code=400, detail="Seleccione o arrastre un archivo PDF de Hoja Diaria.")
 
+    hash_pdf = folio_db.calcular_hash_pdf(pdf_bytes)
     try:
         sesion = await asyncio.to_thread(
             pdf_parser.extraer_pdf_hojas_urgencias,
@@ -1165,9 +1808,32 @@ async def api_parse_pdf(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Error al procesar el archivo PDF: {exc}") from exc
 
+    sesion["hash_pdf"] = hash_pdf
+    total_pags = len(sesion.get("registros", []))
+    for r_item in sesion.get("registros", []):
+        pag_num = int(r_item.get("pagina") or 1)
+        r_item["hash_pdf"] = folio_db.calcular_hash_pagina_pdf(hash_pdf, pag_num, total_pags)
+        r_item["hash_pdf_archivo"] = hash_pdf
     async with _SESSION_LOCK:
         _guardar_sesion_atomico(sesion)
-    return sesion
+
+    try:
+        _, _, _, primer_folio = folio_db.construir_folio_operativo(
+            sesion.get("mes_folio") or mm_norm,
+            sesion.get("anio_folio") or aa_norm,
+            consec_inicial,
+        )
+        await asyncio.to_thread(
+            folio_db.registrar_evento_bitacora,
+            "INFO",
+            "SESION_PDF_CARGADA",
+            primer_folio,
+            f"Lote procesado: {sesion.get('total_paginas', 0)} página(s), hash_pdf={hash_pdf}, inicio=#{consec_inicial}.",
+        )
+    except Exception:
+        pass
+
+    return await _adjuntar_estados_folios_db(sesion)
 
 
 @app.post("/api/session/resequence")
@@ -1189,7 +1855,7 @@ async def api_resequence(req: ResequenceRequest):
                 if req.folio_inicial is not None and req.desde_indice == 0:
                     sesion["consecutivo_inicial"] = req.folio_inicial
                 _guardar_sesion_atomico(sesion)
-                return sesion
+                return await _adjuntar_estados_folios_db(sesion)
             raise HTTPException(status_code=400, detail="No hay expedientes cargados en la sesión.")
 
         inicio = max(0, min(req.desde_indice, len(registros) - 1))
@@ -1221,7 +1887,7 @@ async def api_resequence(req: ResequenceRequest):
 
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(registros)
         _guardar_sesion_atomico(sesion)
-        return sesion
+    return await _adjuntar_estados_folios_db(sesion)
 
 
 @app.patch("/api/patients/{patient_id}")
@@ -1277,16 +1943,163 @@ async def api_update_patient(patient_id: str, payload: PatientPatch):
                 if hv not in {"SI", "NO", ""}:
                     raise HTTPException(status_code=400, detail="Hoja de violencia/lesión solo acepta SI o NO.")
                 reg["hoja_violencia_lesion"] = hv or "NO"
+            elif k == "diagnosticos" and isinstance(v, list):
+                diags_limpios = []
+                for idx_d, item_d in enumerate(v[: pdf_parser.MAX_DIAGNOSTICOS_CIE]):
+                    cod_d = pdf_parser.normalizar_codigo_cie(item_d.get("codigo", ""))
+                    desc_d = _sanitizar_texto(item_d.get("descripcion", ""), max_len=350).upper()
+                    if cod_d:
+                        diags_limpios.append(
+                            {
+                                "codigo": cod_d,
+                                "descripcion": desc_d,
+                                "principal": bool(item_d.get("principal")) or idx_d == 0,
+                            }
+                        )
+                reg["diagnosticos"] = diags_limpios
+                if diags_limpios:
+                    reg["cie10"] = diags_limpios[0]["codigo"]
+                    if diags_limpios[0]["descripcion"]:
+                        reg["descripcion_cie"] = diags_limpios[0]["descripcion"]
+            elif k == "es_paciente_desconocido":
+                reg["es_paciente_desconocido"] = bool(v)
+                if not reg["es_paciente_desconocido"]:
+                    reg["campos_pendientes_confirmar"] = []
+            elif k == "campos_pendientes_confirmar" and isinstance(v, list):
+                reg["campos_pendientes_confirmar"] = [
+                    str(c).strip()
+                    for c in v
+                    if str(c).strip() in pdf_parser.CAMPOS_PENDIENTES_NN_VALIDOS
+                ]
             else:
                 reg[k] = _sanitizar_texto(v, max_len=350)
+
+        # Si el usuario editó manualmente campos que estaban marcados en amarillo, mantener coherencia
+        if "diagnosticos" not in datos and ("cie10" in datos or "descripcion_cie" in datos):
+            reg["diagnosticos"] = pdf_parser.normalizar_diagnosticos(
+                reg.get("diagnosticos"),
+                cie_principal=reg.get("cie10", ""),
+                desc_principal=reg.get("descripcion_cie", ""),
+            )
 
         sesion["registros"][idx] = reg
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(sesion["registros"])
         _guardar_sesion_atomico(sesion)
-        return {
-            "patient": sesion["registros"][idx],
-            "registros": sesion["registros"],
-        }
+        patient_out = dict(sesion["registros"][idx])
+        regs_out = list(sesion["registros"])
+        folios_lote = [str(r.get("folio") or "").strip() for r in regs_out if r.get("folio")]
+    estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    return {
+        "patient": patient_out,
+        "registros": regs_out,
+        "estados_folios_db": estados_db,
+    }
+
+
+@app.post("/api/patients/{patient_id}/perfil-nn")
+async def api_aplicar_perfil_nn(patient_id: str, req: PerfilNNRequest):
+    pid = _validar_patient_id(patient_id)
+    async with _SESSION_LOCK:
+        sesion = _cargar_sesion()
+        idx, reg = _buscar_registro(sesion, pid)
+        reg_actualizado = pdf_parser.aplicar_perfil_paciente_desconocido(
+            reg,
+            activar=req.activar,
+            confirmar_campos=req.confirmar_campos,
+        )
+        sesion["registros"][idx] = reg_actualizado
+        sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(sesion["registros"])
+        _guardar_sesion_atomico(sesion)
+        patient_out = dict(sesion["registros"][idx])
+        regs_out = list(sesion["registros"])
+        folios_lote = [str(r.get("folio") or "").strip() for r in regs_out if r.get("folio")]
+
+    try:
+        folio_rel = str(patient_out.get("folio") or "")
+        if req.confirmar_campos is not None:
+            cod_ev = "PERFIL_NN_CAMPOS_CONFIRMADOS"
+            det_ev = f"Confirmados {len(req.confirmar_campos)} campo(s) del perfil NN; pendientes: {len(patient_out.get('campos_pendientes_confirmar') or [])}."
+        elif req.activar:
+            cod_ev = "PERFIL_NN_ACTIVADO"
+            det_ev = f"Perfil administrativo estándar NN activado ({len(patient_out.get('campos_pendientes_confirmar') or [])} campo(s) marcados en amarillo para confirmar)."
+        else:
+            cod_ev = "PERFIL_NN_DESACTIVADO"
+            det_ev = "Perfil rápido NN desactivado por el operador."
+        await asyncio.to_thread(
+            folio_db.registrar_evento_bitacora,
+            "WARN" if req.activar and req.confirmar_campos is None else "INFO",
+            cod_ev,
+            folio_rel,
+            det_ev,
+        )
+    except Exception:
+        pass
+
+    estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    return {
+        "patient": patient_out,
+        "registros": regs_out,
+        "estados_folios_db": estados_db,
+    }
+
+
+@app.post("/api/session/paciente-nn")
+async def api_crear_paciente_nn(req: NuevoPacienteNNRequest):
+    mm_norm = _validar_mes_folio_estricto(req.mes_folio, permitir_vacio=True)
+    aa_norm = _validar_anio_folio_estricto(req.anio_folio, permitir_vacio=True)
+
+    async with _SESSION_LOCK:
+        sesion = _cargar_sesion()
+        registros = list(sesion.get("registros", []))
+        mm_use = mm_norm or sesion.get("mes_folio") or _mes_anio_default()[0]
+        aa_use = aa_norm or sesion.get("anio_folio") or _mes_anio_default()[1]
+
+        consec_nuevo = req.consecutivo
+        if consec_nuevo is None:
+            max_lote = max((int(r.get("consecutivo") or 0) for r in registros), default=0)
+            base_cand = max_lote + 1 if max_lote > 0 else int(sesion.get("consecutivo_inicial") or 1)
+            if base_cand > MAX_FOLIO:
+                raise HTTPException(status_code=400, detail=f"No hay consecutivo disponible menor o igual a {MAX_FOLIO}.")
+            verif = await asyncio.to_thread(folio_db.verificar_folio, mm_use, aa_use, base_cand, False)
+            if verif.get("ocupado") and verif.get("siguiente_consecutivo"):
+                consec_nuevo = int(verif["siguiente_consecutivo"])
+            else:
+                consec_nuevo = base_cand
+
+        num_pag = len(registros) + 1
+        nuevo_reg = pdf_parser.crear_registro_paciente_nn(
+            consecutivo=consec_nuevo,
+            mes_folio=mm_use,
+            anio_folio=aa_use,
+            numero_pagina=num_pag,
+        )
+        registros.append(nuevo_reg)
+        sesion["mes_folio"] = mm_use
+        sesion["anio_folio"] = aa_use
+        if not sesion.get("consecutivo_inicial"):
+            sesion["consecutivo_inicial"] = consec_nuevo
+        if not sesion.get("archivo_pdf"):
+            sesion["archivo_pdf"] = "Captura rápida (Paciente NN)"
+            sesion["fecha_carga"] = datetime.now().strftime("%d/%m/%Y %H:%M")
+        sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(registros)
+        sesion["total_paginas"] = len(sesion["registros"])
+        _guardar_sesion_atomico(sesion)
+        patient_out = dict(sesion["registros"][-1])
+
+    try:
+        await asyncio.to_thread(
+            folio_db.registrar_evento_bitacora,
+            "WARN",
+            "PACIENTE_NN_CREADO",
+            str(patient_out.get("folio") or ""),
+            f"Expediente rápido Paciente NN creado (pendientes por confirmar: {len(patient_out.get('campos_pendientes_confirmar') or [])}).",
+        )
+    except Exception:
+        pass
+
+    resp = await _adjuntar_estados_folios_db(sesion)
+    resp["patient"] = patient_out
+    return resp
 
 
 @app.post("/api/patients/{patient_id}/audit")
@@ -1358,16 +2171,11 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
     if _shutdown_in_progress:
         raise HTTPException(status_code=503, detail="El servicio está finalizando la sesión.")
 
-    if _EDGE_FILL_LOCK.locked():
-        raise HTTPException(
-            status_code=409,
-            detail="Ya hay una captura en progreso en Microsoft Edge. Espere a que concluya antes de iniciar otra.",
-        )
-
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
         _, reg = _buscar_registro(sesion, pid)
         copia_reg = dict(reg)
+        hash_pdf_sesion = str(reg.get("hash_pdf") or sesion.get("hash_pdf") or "")[:16]
 
     folio_str = str(copia_reg.get("folio") or "").strip()
     if not re.fullmatch(r"\d{8}", folio_str):
@@ -1376,30 +2184,69 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             detail="El folio de Estadística debe tener exactamente 8 dígitos numéricos antes de iniciar la captura en SINBA.",
         )
 
-    async with _EDGE_FILL_LOCK:
+    mm_reg = str(copia_reg.get("mes_folio") or folio_str[:2])
+    aa_reg = str(copia_reg.get("anio_folio") or folio_str[2:4])
+    consec_reg = int(copia_reg.get("consecutivo") or int(folio_str[4:]))
+    pestana_captura_info: dict[str, Any] = {
+        "pestana_edge": "",
+        "indice_visual": "",
+        "target_id": "",
+        "folio_db_res": None,
+    }
+
+    def _on_pestana_adquirida(pestana_dest: dict[str, Any], pestana_etiqueta: str) -> None:
+        """Registra en SQLite el inicio operativo por pestaña (cero PII) al adquirir el bloqueo."""
+        pestana_captura_info["pestana_edge"] = pestana_etiqueta
+        pestana_captura_info["indice_visual"] = str(pestana_dest.get("indice_visual") or "")
+        pestana_captura_info["target_id"] = str(pestana_dest.get("target_id") or "")
         try:
-            resultado = await _run_cdp_with_timeout(
-                llenar_sinba.llenar_expediente_en_edge,
-                copia_reg,
-                llenar_sinba.CDP_URL,
-                req.forzar_profesional,
-                req.incluir_paciente,
-                req.reanudar_desde_paciente,
-                True,
-                timeout_sec=CDP_FILL_TIMEOUT,
+            pestana_captura_info["folio_db_res"] = folio_db.registrar_folio(
+                mes=mm_reg,
+                anio=aa_reg,
+                consecutivo=consec_reg,
+                estado="PRELLENADO",
+                hash_pdf=hash_pdf_sesion,
+                pestana_edge=pestana_etiqueta,
+                detalle_operativo=f"Captura iniciada en {pestana_etiqueta}.",
             )
-        except HTTPException:
-            raise
-        except RuntimeError as exc:
-            msg = str(exc)
-            low = msg.lower()
-            if "no se pudo conectar" in low or "puerto" in low or "cdp" in low:
-                raise HTTPException(status_code=503, detail=msg) from exc
-            if "pestaña" in low and "sinba" in low:
-                raise HTTPException(status_code=409, detail=msg) from exc
-            raise HTTPException(status_code=400, detail=msg) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            pass
+
+    # Bloqueo independiente por target_id administrado en llenar_sinba._TAB_LOCKS
+    target_id_efectivo = req.target_id if FEATURE_MULTI_PESTANA else None
+    try:
+        resultado = await _run_cdp_with_timeout(
+            llenar_sinba.llenar_expediente_en_edge,
+            copia_reg,
+            llenar_sinba.CDP_URL,
+            req.forzar_profesional,
+            req.incluir_paciente,
+            req.reanudar_desde_paciente,
+            True,
+            target_id_efectivo,
+            _on_pestana_adquirida,
+            timeout_sec=CDP_FILL_TIMEOUT,
+        )
+    except HTTPException:
+        raise
+    except (
+        llenar_sinba.PestanaOcupadaError,
+        llenar_sinba.LimiteParaleloError,
+        llenar_sinba.PestanaNoEncontradaError,
+    ) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "no se pudo conectar" in low or "puerto" in low or "cdp" in low:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        if "pestaña" in low and "sinba" in low:
+            raise HTTPException(status_code=409, detail=msg) from exc
+        raise HTTPException(status_code=400, detail=msg) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    pestana_edge_final = str(resultado.get("pestana_edge") or pestana_captura_info.get("pestana_edge") or "")
 
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
@@ -1418,15 +2265,75 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             reg["motivo_pausa_paciente"] = ""
             reg["campos_faltantes_paciente"] = []
             reg["ultimo_llenado"] = resultado
+            reg["estado_folio_db"] = "PRELLENADO"
+            if pestana_edge_final:
+                reg["pestana_edge"] = pestana_edge_final
         sesion["registros"][idx] = reg
         _guardar_sesion_atomico(sesion)
-        return {
-            "ok": bool(resultado.get("ok")),
-            "pausado_en_paciente": bool(resultado.get("pausado_en_paciente")),
-            "resultado": resultado,
-            "patient": reg,
-            "registros": sesion["registros"],
-        }
+        folios_lote = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
+        reg_resp = dict(reg)
+        regs_resp = list(sesion["registros"])
+
+    folio_db_res = pestana_captura_info.get("folio_db_res")
+    if resultado.get("pausado_en_paciente"):
+        try:
+            await asyncio.to_thread(
+                folio_db.registrar_evento_bitacora,
+                "WARN",
+                "CAPTURA_PAUSADA_PACIENTE",
+                folio_str,
+                f"Captura detenida en módulo Paciente en {pestana_edge_final or 'Edge'}.",
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            if folio_db_res is None:
+                folio_db_res = await asyncio.to_thread(
+                    folio_db.registrar_folio,
+                    mm_reg,
+                    aa_reg,
+                    consec_reg,
+                    "PRELLENADO",
+                    hash_pdf_sesion,
+                    pestana_edge_final or f"SINBA-SEUL (Edge {llenar_sinba.CDP_PORT})",
+                    f"Prellenado completo en {pestana_edge_final or 'Edge'} (detenido antes de #bt_guardar).",
+                )
+            else:
+                await asyncio.to_thread(
+                    folio_db.registrar_evento_bitacora,
+                    "INFO",
+                    "CAPTURA_COMPLETADA_PESTANA",
+                    folio_str,
+                    f"Prellenado finalizado en {pestana_edge_final or 'Edge'} (detenido antes de #bt_guardar).",
+                )
+        except Exception:
+            pass
+
+    estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    return {
+        "ok": bool(resultado.get("ok")),
+        "pausado_en_paciente": bool(resultado.get("pausado_en_paciente")),
+        "target_id": resultado.get("target_id", pestana_captura_info.get("target_id", "")),
+        "indice_visual": resultado.get("indice_visual", pestana_captura_info.get("indice_visual", "")),
+        "pestana_edge": pestana_edge_final,
+        "resultado": resultado,
+        "folio_db": folio_db_res,
+        "estados_folios_db": estados_db,
+        "patient": reg_resp,
+        "registros": regs_resp,
+    }
+
+
+@app.post("/api/capturar")
+async def api_capturar(req: CapturarRequest):
+    fill_req = FillRequest(
+        forzar_profesional=req.forzar_profesional,
+        incluir_paciente=req.incluir_paciente,
+        reanudar_desde_paciente=req.reanudar_desde_paciente,
+        target_id=req.target_id,
+    )
+    return await _ejecutar_llenado_edge(req.patient_id, fill_req)
 
 
 @app.post("/api/patients/{patient_id}/fill")
@@ -1440,6 +2347,7 @@ async def api_resume_patient(patient_id: str, req: FillRequest):
         forzar_profesional=req.forzar_profesional,
         incluir_paciente=True,
         reanudar_desde_paciente=True,
+        target_id=req.target_id,
     )
     return await _ejecutar_llenado_edge(patient_id, req_reanudar)
 

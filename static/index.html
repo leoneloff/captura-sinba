@@ -35,6 +35,7 @@
           <div class="brand-title-row">
             <h1 class="brand-title">Sistema de Asistencia para Captura SINBA</h1>
             <span class="brand-unit-tag">Área de Estadística</span>
+            <span class="brand-beta-tag mono hidden" id="brand-beta-tag" title="Compilación beta aislada · Base local historial_folios_beta.db"></span>
           </div>
           <p class="brand-sub">Precisión y agilidad en el registro estadístico de Urgencias.</p>
         </div>
@@ -63,7 +64,7 @@
         <select id="select-ollama-model" class="select-compact" aria-label="Modelo local de Ollama" title="Modelo local sin conexión externa"></select>
 
         <button type="button" class="version-pill-btn" id="btn-open-updates" title="Versión instalada y gestión de actualizaciones">
-          <span id="version-pill-text">v1.2.0</span>
+          <span id="version-pill-text">v1.3.0</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-toggle-theme" title="Alternar entre Modo Claro y Modo Oscuro">
@@ -74,6 +75,11 @@
         <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-status" title="Actualizar estado de Microsoft Edge y asistente local">
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
           <span>Actualizar estado</span>
+        </button>
+
+        <button type="button" class="btn btn-xs btn-secondary" id="btn-open-bitacora" title="Consultar bitácora técnica local de folios (sin datos clínicos)">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-list"></use></svg>
+          <span>Bitácora</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-open-reglas" title="Consultar lineamientos de captura SINBA">
@@ -221,7 +227,7 @@
               </div>
             </div>
 
-            <!-- PDF local rápido + Botón procesar -->
+            <!-- PDF local rápido + Botón procesar + Carpeta opcional Urgencias -->
             <div class="field-group loader-actions-col">
               <label for="select-local-pdf">O seleccione un PDF de la carpeta local</label>
               <select id="select-local-pdf">
@@ -231,7 +237,45 @@
                 <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-file-pdf"></use></svg>
                 <span>Procesar PDF y generar folios</span>
               </button>
+              <div class="urgencias-folder-box">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-full btn-urgencias-folder"
+                  id="btn-read-urgencias-folder"
+                  title="Leer automáticamente uno o varios PDFs (incluyendo multipágina) desde Escritorio\PDF_Hojas_Urgencias"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-folder"></use></svg>
+                  <span>Leer carpeta de Urgencias</span>
+                  <span class="badge badge-navy mono" id="urgencias-folder-count">0 PDF</span>
+                </button>
+                <label class="urgencias-dup-opt" title="Omitir páginas/PDFs cuyo hash_pdf ya exista en SQLite (desmarque para mostrarlos marcados)">
+                  <input type="checkbox" id="chk-urgencias-omitir-dup" checked />
+                  <span>Omitir ya registrados en SQLite</span>
+                </label>
+              </div>
             </div>
+          </div>
+          <div class="urgencias-summary-banner hidden" id="urgencias-summary-banner" role="status">
+            <div class="urgencias-summary-copy">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-folder"></use></svg>
+              <span id="urgencias-summary-text"></span>
+            </div>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-dismiss-urgencias-summary" aria-label="Ocultar resumen">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+            </button>
+          </div>
+          <div class="folio-dup-banner hidden" id="folio-dup-banner" role="alert">
+            <div class="folio-dup-info">
+              <svg class="icon-md folio-dup-icon" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+              <div class="folio-dup-copy">
+                <strong id="folio-dup-title">Folio ya registrado localmente</strong>
+                <span id="folio-dup-detail"></span>
+              </div>
+            </div>
+            <button type="button" class="btn btn-xs btn-primary" id="btn-jump-next-folio">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-skip-forward"></use></svg>
+              <span id="btn-jump-next-folio-text">Usar siguiente disponible</span>
+            </button>
           </div>
           <div class="inline-error hidden" id="loader-error" role="alert"></div>
         </section>
@@ -261,6 +305,7 @@
               <button type="button" class="chip" data-filter="Listo">Listos</button>
               <button type="button" class="chip" data-filter="Llenado">Capturados</button>
               <button type="button" class="chip" data-filter="alertas">Con alertas</button>
+              <button type="button" class="chip" data-filter="especiales" title="Expedientes con múltiples diagnósticos CIE-10 o perfil Paciente NN">Casos especiales</button>
             </div>
 
             <div class="toolbar-right">
@@ -269,6 +314,10 @@
                 <input type="number" id="input-reseq-base" min="1" max="9999" placeholder="Desde #" aria-label="Consecutivo base para renumerar" />
                 <button type="button" class="btn btn-xs btn-secondary" id="btn-reseq-all">Renumerar</button>
               </div>
+              <button type="button" class="btn btn-xs btn-nn-quick" id="btn-new-nn-patient" title="Agregar un expediente rápido para paciente desconocido o inconsciente (NN) con campos administrativos estándar">
+                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-user-alert"></use></svg>
+                <span>Paciente NN</span>
+              </button>
               <button type="button" class="btn btn-xs btn-accent" id="btn-audit-all" title="Validar todos los expedientes con el asistente local Ollama">
                 <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-clipboard-check"></use></svg>
                 <span>Validar lote</span>
@@ -292,6 +341,18 @@
               </div>
             </div>
             <div class="safety-controls">
+              <div class="sinba-tab-picker hidden" id="sinba-tab-picker" title="Seleccione la pestaña de Microsoft Edge destino para enviar la captura">
+                <label for="select-sinba-tab" class="sinba-tab-label">Pestaña SINBA destino</label>
+                <div class="sinba-tab-select-row">
+                  <select id="select-sinba-tab" class="select-compact select-sinba-tab" aria-label="Pestaña SINBA destino">
+                    <option value="">Sin pestañas SINBA abiertas</option>
+                  </select>
+                  <button type="button" class="btn btn-xs btn-secondary btn-icon-only" id="btn-refresh-tabs" title="Actualizar pestañas de SINBA abiertas en Microsoft Edge" aria-label="Actualizar pestañas SINBA">
+                    <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+                  </button>
+                  <span class="badge badge-neutral" id="sinba-tab-state-pill">En espera</span>
+                </div>
+              </div>
               <label class="toggle-beta" title="Activado: valida Paciente (CURP o Nombre y Fecha de Nacimiento) y detiene el proceso si requiere intervención manual. Desactivado: omite el módulo de Paciente.">
                 <input type="checkbox" id="chk-include-patient" checked />
                 <span class="toggle-track"></span>
@@ -388,7 +449,7 @@
           <svg class="icon-sm" aria-hidden="true"><use href="/static/icons.svg#icon-shield"></use></svg>
           <span>Términos de uso, privacidad y autoría</span>
         </button>
-        <span class="footer-version mono" id="footer-version">v1.2.0</span>
+        <span class="footer-version mono" id="footer-version">v1.3.0</span>
       </div>
     </footer>
   </div>
@@ -409,6 +470,43 @@
 
       <div class="drawer-body">
         <div id="editor-pause-box" class="pause-box hidden"></div>
+        <div id="editor-nn-bar" class="nn-profile-bar">
+          <div class="nn-profile-info">
+            <span class="badge badge-warn" id="ed-nn-badge">Caso especial · Paciente NN</span>
+            <span class="nn-profile-meta" id="ed-nn-meta">
+              Prellene campos administrativos estándar para pacientes desconocidos o inconscientes y resalte en amarillo lo pendiente de confirmar.
+            </span>
+          </div>
+          <div class="nn-profile-actions">
+            <button type="button" class="btn btn-xs btn-nn-quick" id="btn-ed-apply-nn" title="Prellenar campos administrativos estándar de Paciente NN / Desconocido y marcar en amarillo los campos por confirmar">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-user-alert"></use></svg>
+              <span>Perfil rápido NN</span>
+            </button>
+            <button type="button" class="btn btn-xs btn-emerald hidden" id="btn-ed-confirm-nn" title="Confirmar todos los campos administrativos marcados en amarillo">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-check-circle"></use></svg>
+              <span>Confirmar campos NN</span>
+            </button>
+            <button type="button" class="btn btn-xs btn-ghost hidden" id="btn-ed-clear-nn" title="Quitar modo Paciente NN de este expediente">
+              <span>Quitar modo NN</span>
+            </button>
+          </div>
+        </div>
+        <div id="editor-folio-db-bar" class="folio-db-bar hidden">
+          <div class="folio-db-bar-info">
+            <span class="badge badge-neutral" id="ed-folio-db-badge">Sin registro local</span>
+            <span class="folio-db-bar-meta" id="ed-folio-db-meta">Control operativo de folio en SQLite local (sin datos clínicos).</span>
+          </div>
+          <div class="folio-db-bar-actions">
+            <button type="button" class="btn btn-xs btn-emerald" id="btn-ed-mark-confirmado" title="Marcar folio como guardado manualmente y confirmado en SINBA">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-check-circle"></use></svg>
+              <span>Confirmar folio</span>
+            </button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btn-ed-mark-omitido" title="Marcar folio como omitido en el historial local">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-x-circle"></use></svg>
+              <span>Marcar omitido</span>
+            </button>
+          </div>
+        </div>
         <div id="editor-alerts-box" class="alerts-stack"></div>
         <div id="editor-audit-box" class="audit-box hidden"></div>
         <div id="editor-fill-box" class="fill-box hidden"></div>
@@ -436,7 +534,7 @@
 
           <div class="section-divider">Identificación del Paciente y Domicilio (Sin completar campos faltantes automáticamente)</div>
 
-          <div class="field-group span-2">
+          <div class="field-group span-2" data-nn-field="paciente">
             <label for="ed-paciente">Nombre completo del paciente</label>
             <input type="text" id="ed-paciente" />
           </div>
@@ -445,41 +543,41 @@
             <input type="text" id="ed-curp-paciente" class="mono" maxlength="18" placeholder="Vacía si es genérica" />
           </div>
 
-          <div class="field-group">
+          <div class="field-group" data-nn-field="fecha_nacimiento">
             <label for="ed-fecha-nac">Fecha de nacimiento</label>
             <input type="text" id="ed-fecha-nac" class="mono" placeholder="DD/MM/AAAA" />
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="sexo">
             <label for="ed-sexo">Sexo biológico <span id="ed-sexo-fuente" class="badge badge-neutral"></span></label>
             <select id="ed-sexo"></select>
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="edad">
             <label for="ed-edad">Edad cumplida</label>
             <input type="text" id="ed-edad" />
           </div>
 
-          <div class="field-group">
+          <div class="field-group" data-nn-field="entidad_nacimiento">
             <label for="ed-entidad-nac">Entidad de nacimiento</label>
             <input type="text" id="ed-entidad-nac" />
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="derechohabiencia">
             <label for="ed-derechohabiencia">Derechohabiencia / Afiliación</label>
             <select id="ed-derechohabiencia"></select>
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="lgbt">
             <label for="ed-lgbt">Comunidad LGBT+ (Hoja PDF)</label>
             <select id="ed-lgbt"></select>
           </div>
 
-          <div class="field-group">
+          <div class="field-group" data-nn-field="domicilio.entidad">
             <label for="ed-dom-entidad">Entidad de residencia</label>
             <input type="text" id="ed-dom-entidad" />
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="domicilio.municipio">
             <label for="ed-dom-municipio">Municipio</label>
             <input type="text" id="ed-dom-municipio" />
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="domicilio.localidad">
             <label for="ed-dom-localidad">Localidad</label>
             <input type="text" id="ed-dom-localidad" />
           </div>
@@ -488,7 +586,7 @@
             <label for="ed-dom-cp">Código postal</label>
             <input type="text" id="ed-dom-cp" class="mono" maxlength="5" />
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="domicilio.nombre_vialidad">
             <label for="ed-dom-vialidad">Nombre de vialidad</label>
             <input type="text" id="ed-dom-vialidad" />
           </div>
@@ -497,7 +595,7 @@
             <input type="text" id="ed-dom-numext" class="mono" />
           </div>
 
-          <div class="field-group span-2">
+          <div class="field-group span-2" data-nn-field="domicilio.nombre_asentamiento">
             <label for="ed-dom-asentamiento">Nombre de asentamiento / colonia</label>
             <input type="text" id="ed-dom-asentamiento" />
           </div>
@@ -508,7 +606,7 @@
 
           <div class="section-divider">Profesional Responsable (Prioridad por CURP en SINBA)</div>
 
-          <div class="field-group span-2">
+          <div class="field-group span-2" data-nn-field="medico">
             <label for="ed-medico">Médico responsable *</label>
             <input type="text" id="ed-medico" required />
           </div>
@@ -519,11 +617,11 @@
 
           <div class="section-divider">Estancia y Fechas de Atención (Valores literales de Hoja Diaria)</div>
 
-          <div class="field-group">
+          <div class="field-group" data-nn-field="fecha_ingreso">
             <label for="ed-fecha-ingreso">Fecha de ingreso (DD/MM/AAAA) *</label>
             <input type="text" id="ed-fecha-ingreso" class="mono" placeholder="DD/MM/AAAA" required />
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="hora_ingreso">
             <label for="ed-hora-ingreso">Hora de ingreso (HH:MM) *</label>
             <input type="text" id="ed-hora-ingreso" class="mono" placeholder="HH:MM" required />
           </div>
@@ -536,19 +634,19 @@
             <input type="text" id="ed-hora-alta" class="mono" placeholder="HH:MM" required />
           </div>
 
-          <div class="field-group">
+          <div class="field-group" data-nn-field="tipo_urgencia">
             <label for="ed-tipo-urgencia">Tipo de urgencia *</label>
             <select id="ed-tipo-urgencia"></select>
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="motivo_atencion">
             <label for="ed-motivo-atencion">Motivo de atención *</label>
             <select id="ed-motivo-atencion"></select>
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="tipo_cama">
             <label for="ed-tipo-cama">Tipo de cama *</label>
             <select id="ed-tipo-cama"></select>
           </div>
-          <div class="field-group">
+          <div class="field-group" data-nn-field="alta_por">
             <label for="ed-alta-por">Alta por (enviado a) *</label>
             <select id="ed-alta-por"></select>
           </div>
@@ -578,15 +676,52 @@
             <select id="ed-afromexicano"></select>
           </div>
 
-          <div class="section-divider">Diagnóstico Principal (CIE-10) y Causa Externa</div>
+          <div class="section-divider">Diagnósticos (CIE-10 · hasta 5 códigos) y Causa Externa</div>
 
-          <div class="field-group">
+          <div class="multi-dx-banner span-3 hidden" id="ed-multi-dx-banner" role="alert">
+            <svg class="icon-md" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+            <div class="multi-dx-banner-copy">
+              <strong id="ed-multi-dx-title">Múltiples diagnósticos CIE-10 detectados</strong>
+              <span id="ed-multi-dx-detail">Capture todos los códigos adicionales en SINBA para evitar registrar únicamente el primero.</span>
+            </div>
+          </div>
+
+          <div class="field-group" data-nn-field="cie10">
             <label for="ed-cie10">Código CIE-10 principal *</label>
             <input type="text" id="ed-cie10" class="mono" required />
           </div>
-          <div class="field-group span-2">
+          <div class="field-group span-2" data-nn-field="descripcion_cie">
             <label for="ed-descripcion-cie">Descripción de la afección principal *</label>
             <input type="text" id="ed-descripcion-cie" required />
+          </div>
+
+          <div class="secondary-dx-box span-3" id="ed-secondary-dx-box">
+            <div class="secondary-dx-header">
+              <span>Diagnósticos adicionales CIE-10 (códigos 2 a 5 · captura manual en SINBA)</span>
+              <span class="badge badge-neutral mono" id="ed-dx-count-badge">1 / 5</span>
+            </div>
+            <div class="secondary-dx-grid">
+              <div class="sec-dx-row">
+                <span class="sec-dx-num mono">2</span>
+                <input type="text" id="ed-dx2-code" class="mono sec-dx-code" maxlength="10" placeholder="Código (ej. S610)" aria-label="Código CIE-10 diagnóstico 2" />
+                <input type="text" id="ed-dx2-desc" class="sec-dx-desc" placeholder="Descripción diagnóstico 2 (opcional)" aria-label="Descripción diagnóstico 2" />
+              </div>
+              <div class="sec-dx-row">
+                <span class="sec-dx-num mono">3</span>
+                <input type="text" id="ed-dx3-code" class="mono sec-dx-code" maxlength="10" placeholder="Código (ej. I10X)" aria-label="Código CIE-10 diagnóstico 3" />
+                <input type="text" id="ed-dx3-desc" class="sec-dx-desc" placeholder="Descripción diagnóstico 3 (opcional)" aria-label="Descripción diagnóstico 3" />
+              </div>
+              <div class="sec-dx-row">
+                <span class="sec-dx-num mono">4</span>
+                <input type="text" id="ed-dx4-code" class="mono sec-dx-code" maxlength="10" placeholder="Código (ej. E119)" aria-label="Código CIE-10 diagnóstico 4" />
+                <input type="text" id="ed-dx4-desc" class="sec-dx-desc" placeholder="Descripción diagnóstico 4 (opcional)" aria-label="Descripción diagnóstico 4" />
+              </div>
+              <div class="sec-dx-row">
+                <span class="sec-dx-num mono">5</span>
+                <input type="text" id="ed-dx5-code" class="mono sec-dx-code" maxlength="10" placeholder="Código (ej. Z349)" aria-label="Código CIE-10 diagnóstico 5" />
+                <input type="text" id="ed-dx5-desc" class="sec-dx-desc" placeholder="Descripción diagnóstico 5 (opcional)" aria-label="Descripción diagnóstico 5" />
+              </div>
+            </div>
           </div>
 
           <div class="field-group">
@@ -673,7 +808,7 @@
         <div class="update-info-grid">
           <div class="info-tile">
             <div class="info-tile-lbl">Versión instalada</div>
-            <div class="info-tile-val mono" id="upd-local-ver">v1.2.0</div>
+            <div class="info-tile-val mono" id="upd-local-ver">v1.3.0</div>
           </div>
           <div class="info-tile">
             <div class="info-tile-lbl">Versión disponible</div>
@@ -774,6 +909,120 @@
     </div>
   </div>
 
+  <!-- MODAL PREVENTIVO: FOLIO DUPLICADO ANTES DE CAPTURAR -->
+  <div class="modal-backdrop hidden" id="dup-folio-backdrop">
+    <div class="modal-box modal-box-sm" role="dialog" aria-modal="true" aria-labelledby="dup-folio-title">
+      <div class="modal-header">
+        <div class="modal-title-inline">
+          <svg class="icon-md dup-modal-icon" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+          <h2 id="dup-folio-title">Aviso preventivo: Folio ya registrado</h2>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-close-dup-modal" aria-label="Cerrar aviso">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="alert-item alert-warning" id="dup-folio-summary">
+          Este folio ya aparece registrado en el historial local de captura.
+        </div>
+        <div class="update-info-grid">
+          <div class="info-tile">
+            <div class="info-tile-lbl">Folio actual ocupado</div>
+            <div class="info-tile-val mono" id="dup-modal-folio-actual">—</div>
+          </div>
+          <div class="info-tile">
+            <div class="info-tile-lbl">Siguiente disponible</div>
+            <div class="info-tile-val mono" id="dup-modal-folio-siguiente">—</div>
+          </div>
+        </div>
+        <p class="field-help" id="dup-modal-meta">
+          Verifique en SINBA antes de reutilizar un folio existente para evitar colisiones estadísticas.
+        </p>
+        <div class="dup-modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-dup-cancel">Cancelar</button>
+          <button type="button" class="btn btn-ghost" id="btn-dup-proceed-anyway">Continuar con este folio</button>
+          <button type="button" class="btn btn-primary" id="btn-dup-jump-folio">
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-skip-forward"></use></svg>
+            <span id="btn-dup-jump-folio-text">Saltar al siguiente folio</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL BITÁCORA TÉCNICA LOCAL (SIN PII) -->
+  <div class="modal-backdrop hidden" id="bitacora-backdrop">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="bitacora-title">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title-inline">
+            <svg class="icon-md modal-accent-icon" aria-hidden="true"><use href="/static/icons.svg#icon-list"></use></svg>
+            <h2 id="bitacora-title">Bitácora técnica local de folios</h2>
+          </div>
+          <p class="drawer-sub" id="bitacora-subtitle">Registro operativo SQLite (sin datos personales ni clínicos)</p>
+        </div>
+        <div class="modal-header-actions">
+          <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-bitacora">
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+            <span>Actualizar</span>
+          </button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-close-bitacora">
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+            <span>Cerrar</span>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="table-wrap">
+          <table class="patients-table bitacora-table">
+            <thead>
+              <tr>
+                <th style="width: 148px;">Fecha y hora</th>
+                <th style="width: 72px;">Nivel</th>
+                <th style="width: 185px;">Evento</th>
+                <th style="width: 98px;">Folio</th>
+                <th>Detalle operativo</th>
+              </tr>
+            </thead>
+            <tbody id="bitacora-tbody">
+              <tr><td colspan="5" class="empty-state">Cargando bitácora técnica...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL CONFIRMACIÓN DE VACIADO DE LOTE Y CARPETA URGENCIAS -->
+  <div class="modal-backdrop hidden" id="clear-batch-backdrop">
+    <div class="modal-box modal-box-xs" role="dialog" aria-modal="true" aria-labelledby="clear-batch-title">
+      <div class="modal-header">
+        <div class="modal-title-inline">
+          <svg class="icon-md modal-accent-icon" aria-hidden="true"><use href="/static/icons.svg#icon-trash"></use></svg>
+          <h2 id="clear-batch-title">Vaciar lote actual</h2>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-close-clear-batch" aria-label="Cancelar vaciado">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="exit-confirm-msg">
+          Se limpiarán los expedientes cargados en la sesión actual para iniciar un nuevo lote (el historial de folios en SQLite se conserva intacto).
+        </p>
+        <div class="urgencias-clean-offer hidden" id="clear-batch-urgencias-box">
+          <label class="urgencias-clean-check">
+            <input type="checkbox" id="chk-clear-urgencias-folder" />
+            <span id="clear-batch-urgencias-label">Vaciar también los archivos PDF de Escritorio\PDF_Hojas_Urgencias</span>
+          </label>
+        </div>
+        <div class="exit-modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-clear-batch">Cancelar</button>
+          <button type="button" class="btn btn-danger-solid" id="btn-confirm-clear-batch">Vaciar lote</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL CONFIRMACIÓN DE FINALIZACIÓN DE SESIÓN -->
   <div class="modal-backdrop hidden" id="exit-backdrop">
     <div class="modal-box modal-box-xs" role="dialog" aria-modal="true" aria-labelledby="exit-title">
@@ -790,6 +1039,12 @@
         <p class="exit-confirm-msg">
           ¿Desea finalizar la sesión? Se cerrarán de manera segura la consola de captura local y la ventana de Microsoft Edge vinculada a SINBA.
         </p>
+        <div class="urgencias-clean-offer hidden" id="exit-urgencias-box">
+          <label class="urgencias-clean-check">
+            <input type="checkbox" id="chk-exit-clear-urgencias" />
+            <span id="exit-urgencias-label">Vaciar también los archivos PDF de Escritorio\PDF_Hojas_Urgencias al salir</span>
+          </label>
+        </div>
         <div class="exit-modal-actions">
           <button type="button" class="btn btn-secondary" id="btn-cancel-exit">Cancelar</button>
           <button type="button" class="btn btn-danger-solid" id="btn-confirm-exit">Confirmar y finalizar sesión</button>

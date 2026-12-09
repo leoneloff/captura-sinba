@@ -1,5 +1,6 @@
 {
-  "version": "1.2.0",
-  "fecha": "2026-12-08",
-  "notas": "Rediseño visual institucional, identidad formal de Estadística, marca de autoría y refuerzo de estabilidad y seguridad"
+  "version": "1.3.0",
+  "canal": "estable",
+  "fecha": "2026-12-09",
+  "notas": "Lanzamiento de producción v1.3.0: historial local de folios en SQLite (WAL) con prevención de duplicados y bitácora técnica sin PII, alertas clínicas para múltiples diagnósticos (hasta 5 códigos CIE-10), perfil rápido de Paciente NN/Desconocido, lectura y limpieza opcional de Escritorio\\PDF_Hojas_Urgencias (PDFs múltiples y multipágina) y empaquetador .zip limpio en el lanzador."
 }

@@ -5,16 +5,20 @@
 
 from __future__ import annotations
 
+import ctypes
+import fnmatch
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 import webbrowser
+import zipfile
 
 import tkinter as tk
 from tkinter import messagebox
@@ -28,17 +32,187 @@ LOG_PATH = BASE_DIR / "lanzador_sinba.log"
 RESTART_EXIT_CODE = 42
 SHUTDOWN_EXIT_CODE = 43
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+NOMBRE_CARPETA_URGENCIAS = "PDF_Hojas_Urgencias"
+
+ZIP_CARPETAS_EXCLUIDAS = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "edge_perfil_sinba",
+    "respaldo_en_caso_de_errores",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".vscode",
+    ".idea",
+    "node_modules",
+}
+ZIP_ARCHIVOS_EXCLUIDOS = {
+    ".env",
+    "sesion_actual.json",
+    "expediente_actual.json",
+    "lote_listo.json",
+    "config_actualizacion.json",
+    "folioejemplo.md",
+    "modelfile",
+    "modelfile-3b",
+    "pdf_a_imagenes.py",
+    "preparar_expediente.py",
+}
+ZIP_PATRONES_EXCLUIDOS = (
+    ".*",
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.pdf",
+    "*.log",
+    "*.pyc",
+    "*.pyo",
+    "*.bak",
+    "*.bak*.py",
+    "*.tmp",
+    "*.zip",
+    "*.key",
+    "*.pem",
+    "expediente_*.json",
+    "verify_*.py",
+    "test_*.py",
+)
+ZIP_EXTS_RAIZ_PERMITIDAS = {".py", ".md"}
+ZIP_NOMBRES_RAIZ_PERMITIDOS = {
+    "requirements.txt",
+    "version.json",
+    "instalar_sinba.bat",
+    "iniciar_sinba.bat",
+}
+ZIP_EXTS_STATIC_PERMITIDAS = {".html", ".css", ".js", ".svg", ".ico", ".png", ".json", ".woff2"}
+
+
+def _leer_info_version_local(version_path: Path = VERSION_PATH) -> tuple[str, str]:
+    try:
+        if version_path.exists():
+            data = json.loads(version_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                ver = str(data.get("version") or "1.3.0").strip()
+                canal_raw = str(data.get("canal") or "").strip().lower()
+                canal = canal_raw if canal_raw in ("beta", "estable") else ("beta" if "beta" in ver.lower() else "estable")
+                return ver, canal
+    except Exception:
+        pass
+    return "1.3.0", "estable"
 
 
 def _leer_version_local() -> str:
+    return _leer_info_version_local()[0]
+
+
+def _obtener_escritorio_usuario() -> Path:
+    if sys.platform == "win32":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+                ruta = Path(buf.value)
+                if ruta.exists():
+                    return ruta
+        except Exception:
+            pass
+    for candidato in (Path.home() / "Desktop", Path.home() / "Escritorio"):
+        if candidato.exists():
+            return candidato
+    return Path.home() / "Desktop"
+
+
+def _archivo_permitido_en_zip(rel_path: Path) -> bool:
+    partes = rel_path.parts
+    if not partes:
+        return False
+    for seg in partes[:-1]:
+        if seg.lower() in ZIP_CARPETAS_EXCLUIDAS or seg.startswith("."):
+            return False
+
+    nombre_lower = partes[-1].lower()
+    if nombre_lower in ZIP_ARCHIVOS_EXCLUIDOS:
+        return False
+    for pat in ZIP_PATRONES_EXCLUIDOS:
+        if fnmatch.fnmatch(nombre_lower, pat):
+            return False
+
+    if len(partes) == 1:
+        ext = Path(nombre_lower).suffix
+        return ext in ZIP_EXTS_RAIZ_PERMITIDAS or nombre_lower in ZIP_NOMBRES_RAIZ_PERMITIDOS
+
+    if partes[0].lower() == "static" and len(partes) == 2:
+        ext = Path(nombre_lower).suffix
+        return ext in ZIP_EXTS_STATIC_PERMITIDAS
+
+    return False
+
+
+def generar_paquete_zip_beta(
+    origen_dir: Path = BASE_DIR,
+    destino_dir: Path | None = None,
+    version: str | None = None,
+) -> dict[str, object]:
+    """
+    Genera un paquete .zip limpio en el Escritorio (captura-sinba-v<version>.zip),
+    excluyendo .git, .env, __pycache__, *.db, sesion_actual.json y PDFs de prueba.
+    """
+    origen = Path(origen_dir).resolve()
+    ver = (version or _leer_info_version_local(origen / "version.json")[0]).strip()
+    carpeta_destino = Path(destino_dir).resolve() if destino_dir is not None else _obtener_escritorio_usuario()
+    carpeta_destino.mkdir(parents=True, exist_ok=True)
+
+    nombre_zip = f"captura-sinba-v{ver}.zip"
+    prefijo_interno = f"captura-sinba-v{ver}"
+    ruta_zip = carpeta_destino / nombre_zip
+
+    incluidos: list[str] = []
+    fd, tmp_name = tempfile.mkstemp(dir=str(carpeta_destino), prefix=".pkg_", suffix=".tmp")
+    os.close(fd)
     try:
-        if VERSION_PATH.exists():
-            data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("version"):
-                return str(data["version"]).strip()
+        with zipfile.ZipFile(tmp_name, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for root_str, dirs, files in os.walk(origen):
+                # Podar directorios excluidos antes de descender
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d.lower() not in ZIP_CARPETAS_EXCLUIDAS and not d.startswith(".")
+                )
+                root_path = Path(root_str)
+                for fname in sorted(files):
+                    fpath = root_path / fname
+                    if fpath.is_symlink() or not fpath.is_file():
+                        continue
+                    rel = fpath.relative_to(origen)
+                    if not _archivo_permitido_en_zip(rel):
+                        continue
+                    rel_posix = rel.as_posix()
+                    zf.write(fpath, arcname=f"{prefijo_interno}/{rel_posix}")
+                    incluidos.append(rel_posix)
+
+        if not incluidos:
+            raise RuntimeError("No se encontraron archivos válidos del proyecto para empaquetar.")
+        os.replace(tmp_name, ruta_zip)
     except Exception:
-        pass
-    return "1.2.0"
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    return {
+        "ok": True,
+        "ruta_zip": str(ruta_zip),
+        "nombre_zip": nombre_zip,
+        "version": ver,
+        "total_archivos": len(incluidos),
+        "tamano_kb": round(ruta_zip.stat().st_size / 1024, 1),
+        "archivos": sorted(incluidos),
+    }
+
+
+generar_paquete_zip = generar_paquete_zip_beta
 
 
 def _localizar_python_servidor() -> str:
@@ -68,11 +242,22 @@ def _servidor_sinba_activo(port: int, timeout: float = 0.8) -> bool:
         return False
 
 
-def _solicitar_apagado_http(port: int, cerrar_edge: bool = False, timeout: float = 1.2) -> bool:
+def _solicitar_apagado_http(
+    port: int,
+    cerrar_edge: bool = False,
+    vaciar_carpeta_urgencias: bool = False,
+    timeout: float = 1.2,
+) -> bool:
     """Solicita cierre ordenado al servicio FastAPI antes de terminar el subproceso."""
     url = f"http://127.0.0.1:{port}/api/system/shutdown"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    payload = json.dumps({"cerrar_edge": cerrar_edge, "detener_servidor": True}).encode("utf-8")
+    payload = json.dumps(
+        {
+            "cerrar_edge": cerrar_edge,
+            "detener_servidor": True,
+            "vaciar_carpeta_urgencias": vaciar_carpeta_urgencias,
+        }
+    ).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -84,6 +269,38 @@ def _solicitar_apagado_http(port: int, cerrar_edge: bool = False, timeout: float
             return resp.status == 200
     except Exception:
         return False
+
+
+def _contar_pdfs_carpeta_urgencias() -> tuple[Path, int]:
+    override = (os.environ.get("SINBA_URGENCIAS_DIR") or "").strip()
+    urg_dir = Path(override).resolve() if override else (_obtener_escritorio_usuario() / NOMBRE_CARPETA_URGENCIAS)
+    if not urg_dir.exists() or not urg_dir.is_dir():
+        return urg_dir, 0
+    urg_res = urg_dir.resolve()
+    total = sum(
+        1
+        for p in urg_dir.glob("*.pdf")
+        if not p.is_symlink() and p.is_file() and p.resolve().parent == urg_res
+    )
+    return urg_dir, total
+
+
+def _vaciar_pdfs_carpeta_urgencias_local() -> int:
+    urg_dir, _ = _contar_pdfs_carpeta_urgencias()
+    if not urg_dir.exists():
+        return 0
+    urg_res = urg_dir.resolve()
+    eliminados = 0
+    for p in list(urg_dir.glob("*.pdf")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            if p.resolve().parent == urg_res:
+                p.unlink()
+                eliminados += 1
+        except OSError:
+            pass
+    return eliminados
 
 
 def _abrir_url_captura(app_url: str, edge_profile_dir: Path, preferir_edge: bool = True) -> None:
@@ -121,7 +338,8 @@ class LanzadorSinbaApp:
         self.no_edge = os.environ.get("SINBA_NO_EDGE", "0") == "1"
         self.no_browser = os.environ.get("SINBA_NO_BROWSER", "0") == "1"
         self.app_url = f"http://127.0.0.1:{self.port}"
-        self.version = _leer_version_local()
+        self.version, self.canal = _leer_info_version_local()
+        self._vaciar_urgencias_al_salir = False
 
         self.stopping = False
         self._closing = False
@@ -142,7 +360,7 @@ class LanzadorSinbaApp:
         self.root.protocol("WM_DELETE_WINDOW", self.confirmar_salida)
 
         self._construir_interfaz()
-        self._centrar_ventana(430, 286)
+        self._centrar_ventana(496, 348)
 
         # Iniciar Microsoft Edge (puerto 9222) + servicio FastAPI + verificación de puerto
         threading.Thread(target=self._iniciar_edge_y_esperar, daemon=True).start()
@@ -179,12 +397,13 @@ class LanzadorSinbaApp:
             anchor="w",
         ).pack(fill="x", pady=(1, 0))
 
+        es_beta = self.canal == "beta" or "beta" in self.version.lower()
         tk.Label(
             header,
-            text=f"v{self.version}",
-            font=("Consolas", 9, "bold"),
-            fg="#0F2942",
-            bg="#EBF1F8",
+            text=f"BETA · v{self.version}" if es_beta else f"v{self.version}",
+            font=("Consolas", 8, "bold"),
+            fg="#92400E" if es_beta else "#0F2942",
+            bg="#FEF3C7" if es_beta else "#EBF1F8",
             padx=8,
             pady=2,
         ).pack(side="right", anchor="n", padx=(8, 0))
@@ -267,6 +486,24 @@ class LanzadorSinbaApp:
         )
         self.btn_salir.pack(fill="x")
 
+        self.btn_empaquetar = tk.Button(
+            btn_row,
+            text="Empaquetar .zip beta (Escritorio)" if es_beta else f"Generar paquete .zip (v{self.version})",
+            command=self.empaquetar_zip_beta,
+            font=("Segoe UI", 9),
+            bg="#F1F5F9",
+            fg="#334155",
+            activebackground="#E2E8F0",
+            activeforeground="#0F2942",
+            highlightthickness=1,
+            highlightbackground="#CBD5E1",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=5,
+        )
+        self.btn_empaquetar.pack(fill="x", pady=(8, 0))
+
         # Aviso permanente de derechos de autor
         tk.Label(
             outer,
@@ -279,11 +516,13 @@ class LanzadorSinbaApp:
 
     def _centrar_ventana(self, width: int, height: int) -> None:
         self.root.update_idletasks()
+        eff_w = max(width, self.root.winfo_reqwidth())
+        eff_h = max(height, self.root.winfo_reqheight())
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x = max(20, sw - width - 36)
-        y = max(20, sh - height - 80)
-        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        x = max(20, sw - eff_w - 36)
+        y = max(20, sh - eff_h - 80)
+        self.root.geometry(f"{eff_w}x{eff_h}+{x}+{y}")
 
     def _actualizar_estado(self, texto: str, color_dot: str = "#0D9488") -> None:
         if self._closing:
@@ -304,6 +543,63 @@ class LanzadorSinbaApp:
 
     def abrir_pantalla_captura(self) -> None:
         _abrir_url_captura(self.app_url, self.edge_profile_dir, preferir_edge=not self.no_edge)
+
+    def empaquetar_zip_beta(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.btn_empaquetar.config(state="disabled", text="Generando paquete .zip limpio...")
+        except Exception:
+            pass
+
+        def _worker() -> None:
+            try:
+                res = generar_paquete_zip_beta(origen_dir=BASE_DIR, version=self.version)
+                self.root.after(0, lambda: self._fin_empaquetar_ok(res))
+            except Exception as exc:
+                err_msg = str(exc)
+                self.root.after(0, lambda: self._fin_empaquetar_err(err_msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _fin_empaquetar_ok(self, res: dict[str, object]) -> None:
+        if self._closing:
+            return
+        es_beta = self.canal == "beta" or "beta" in self.version.lower()
+        try:
+            self.btn_empaquetar.config(
+                state="normal",
+                text="Empaquetar .zip beta (Escritorio)" if es_beta else f"Generar paquete .zip (v{self.version})",
+            )
+        except Exception:
+            pass
+        messagebox.showinfo(
+            "Paquete .zip generado — Captura SINBA",
+            (
+                f"Se generó el paquete limpio en el Escritorio:\n\n"
+                f"{res['ruta_zip']}\n\n"
+                f"Archivos incluidos: {res['total_archivos']} ({res['tamano_kb']} KB)\n"
+                "Excluidos automáticamente: .git, .env, __pycache__, *.db, sesion_actual.json y PDFs de prueba."
+            ),
+            parent=self.root,
+        )
+
+    def _fin_empaquetar_err(self, err_msg: str) -> None:
+        if self._closing:
+            return
+        es_beta = self.canal == "beta" or "beta" in self.version.lower()
+        try:
+            self.btn_empaquetar.config(
+                state="normal",
+                text="Empaquetar .zip beta (Escritorio)" if es_beta else f"Generar paquete .zip (v{self.version})",
+            )
+        except Exception:
+            pass
+        messagebox.showerror(
+            "Error al generar paquete .zip",
+            f"No se pudo generar el paquete .zip:\n{err_msg}",
+            parent=self.root,
+        )
 
     def _iniciar_edge_y_esperar(self) -> None:
         if not self.no_edge:
@@ -409,10 +705,20 @@ class LanzadorSinbaApp:
         if proc is None or proc.poll() is not None:
             return
         # Solicitar cierre ordenado al servicio FastAPI antes de forzar terminación
-        if _solicitar_apagado_http(self.port, cerrar_edge=False, timeout=1.2):
+        if _solicitar_apagado_http(
+            self.port,
+            cerrar_edge=False,
+            vaciar_carpeta_urgencias=self._vaciar_urgencias_al_salir,
+            timeout=1.2,
+        ):
             try:
                 proc.wait(timeout=3.5)
                 return
+            except Exception:
+                pass
+        if self._vaciar_urgencias_al_salir:
+            try:
+                _vaciar_pdfs_carpeta_urgencias_local()
             except Exception:
                 pass
         try:
@@ -435,6 +741,15 @@ class LanzadorSinbaApp:
         )
         if not respuesta:
             return
+        self._vaciar_urgencias_al_salir = False
+        urg_dir, n_pdfs = _contar_pdfs_carpeta_urgencias()
+        if n_pdfs > 0:
+            limpiar = messagebox.askyesno(
+                "Vaciar carpeta de Urgencias",
+                f"Se encontraron {n_pdfs} archivo(s) PDF en:\n{urg_dir}\n\n¿Desea vaciar esos archivos PDF al finalizar la sesión?",
+                parent=self.root,
+            )
+            self._vaciar_urgencias_al_salir = bool(limpiar)
         self.cerrar_todo_sin_confirmar()
 
     def cerrar_todo_sin_confirmar(self) -> None:
@@ -448,6 +763,7 @@ class LanzadorSinbaApp:
             self.lbl_dot.config(fg="#BE123C")
             self.btn_abrir.config(state="disabled")
             self.btn_salir.config(state="disabled")
+            self.btn_empaquetar.config(state="disabled")
         except Exception:
             pass
 

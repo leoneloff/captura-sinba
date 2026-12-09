@@ -32,9 +32,105 @@ CDP_PORT = int(os.environ.get("SINBA_CDP_PORT", "9222"))
 CDP_URL = f"http://localhost:{CDP_PORT}"
 SINBA_URL = "https://sinba.salud.gob.mx/SIS-SEUL/08_Chihuahua"
 
-# Locks globales para serializar operaciones y lanzamientos de Microsoft Edge
-_EDGE_LOCK = threading.Lock()
+# Bandera de característica multi-pestaña (oculta en producción v1.3.0)
+FEATURE_MULTI_PESTANA = False
+
+# Administrador de bloqueos independientes por pestaña (target_id) y locks auxiliares
+MAX_CAPTURAS_PARALELAS = 2 if FEATURE_MULTI_PESTANA else 1
 _EDGE_LAUNCH_LOCK = threading.Lock()
+_EXP_FILE_LOCK = threading.Lock()
+
+
+class PestanaOcupadaError(RuntimeError):
+    """Se lanza cuando la pestaña destino de Edge ya ejecuta una captura en curso."""
+
+
+class PestanaNoEncontradaError(RuntimeError):
+    """Se lanza cuando el target_id solicitado ya fue cerrado o no corresponde a SINBA."""
+
+
+class LimiteParaleloError(RuntimeError):
+    """Se lanza si se intenta exceder el máximo permitido de capturas paralelas."""
+
+
+class GestorBloqueosPestanas:
+    """Administra bloqueos independientes por target_id de Microsoft Edge CDP."""
+
+    def __init__(self, max_paralelas: int = MAX_CAPTURAS_PARALELAS) -> None:
+        self._meta_lock = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._activas: dict[str, dict[str, Any]] = {}
+        self.max_paralelas = max_paralelas
+
+    def adquirir(self, target_id: str, folio: str = "", indice_visual: str = "") -> None:
+        tid = (target_id or "").strip()
+        if not tid:
+            raise PestanaNoEncontradaError("No se proporcionó un identificador válido de pestaña destino.")
+        etiqueta = indice_visual or "la pestaña seleccionada"
+        with self._meta_lock:
+            if tid in self._activas:
+                raise PestanaOcupadaError(
+                    f"{etiqueta} ya tiene una captura en curso. Seleccione otra pestaña disponible o espere a que concluya."
+                )
+            if len(self._activas) >= self.max_paralelas:
+                raise LimiteParaleloError(
+                    f"Ya existen {self.max_paralelas} capturas simultáneas en ejecución. Espere a que finalice una pestaña."
+                )
+            lock = self._locks.get(tid)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[tid] = lock
+            if not lock.acquire(blocking=False):
+                raise PestanaOcupadaError(
+                    f"{etiqueta} ya se encuentra ocupada por otra captura en curso."
+                )
+            self._activas[tid] = {
+                "target_id": tid,
+                "indice_visual": indice_visual or "Pestaña SINBA",
+                "folio": str(folio or "").strip(),
+                "iniciado_en": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+
+    def liberar(self, target_id: str) -> None:
+        tid = (target_id or "").strip()
+        if not tid:
+            return
+        with self._meta_lock:
+            self._activas.pop(tid, None)
+            lock = self._locks.get(tid)
+            if lock is not None and lock.locked():
+                try:
+                    lock.release()
+                except RuntimeError:
+                    pass
+
+    def esta_ocupada(self, target_id: str) -> bool:
+        with self._meta_lock:
+            return (target_id or "").strip() in self._activas
+
+    def obtener_info_activa(self, target_id: str) -> dict[str, Any] | None:
+        with self._meta_lock:
+            info = self._activas.get((target_id or "").strip())
+            return dict(info) if info else None
+
+    def cantidad_activas(self) -> int:
+        with self._meta_lock:
+            return len(self._activas)
+
+    def hay_activas(self) -> bool:
+        with self._meta_lock:
+            return bool(self._activas)
+
+
+_TAB_LOCKS = GestorBloqueosPestanas(max_paralelas=MAX_CAPTURAS_PARALELAS)
+
+
+def hay_capturas_activas() -> bool:
+    return _TAB_LOCKS.hay_activas()
+
+
+def cantidad_capturas_activas() -> int:
+    return _TAB_LOCKS.cantidad_activas()
 
 
 def cargar_expediente(ruta: Path = EXPEDIENTE_PATH) -> dict[str, Any]:
@@ -158,35 +254,137 @@ def dividir_nombre_completo(nombre_completo: str) -> tuple[str, str, str]:
     return nom, ap1, ap2
 
 
-def verificar_edge_cdp(cdp_url: str = CDP_URL, timeout: float = 0.8) -> dict[str, Any]:
-    """Verifica rápidamente si Edge está escuchando en el puerto CDP y si SINBA está abierto."""
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+_SCHEMES_EXCLUIDOS = ("edge://", "chrome://", "devtools://", "about:", "chrome-extension://", "extension://")
+
+
+def _es_url_local_o_interna(url: str) -> bool:
+    u = (url or "").strip().lower()
+    if not u or u.startswith(_SCHEMES_EXCLUIDOS):
+        return True
+    try:
+        parsed = urlparse(u)
+        host = (parsed.hostname or "").strip().lower()
+        if host in _LOCAL_HOSTS:
+            return True
+    except Exception:
+        return True
+    return False
+
+
+def _es_pestana_sinba(tab_url: str, tab_title: str = "") -> bool:
+    """Identifica pestañas del portal SINBA excluyendo la interfaz local de Captura SINBA."""
+    if _es_url_local_o_interna(tab_url):
+        return False
+    u_low = (tab_url or "").strip().lower()
+    t_low = (tab_title or "").strip().lower()
+    if "sistema de asistencia para captura sinba" in t_low:
+        return False
+    if "sinba.salud.gob.mx" in u_low or "sis-seul" in u_low:
+        return True
+    if "sinba" in t_low or "sis-seul" in t_low or "seul" in t_low:
+        return True
+    return False
+
+
+def _limpiar_titulo_pestana(titulo: str, indice_visual: str) -> str:
+    limpio = " ".join((titulo or "").split()).strip()
+    if not limpio:
+        return f"SINBA-SEUL ({indice_visual})"
+    return limpio[:72]
+
+
+def listar_pestanas_sinba(cdp_url: str = CDP_URL, timeout: float = 1.2) -> dict[str, Any]:
+    """
+    Consulta http://127.0.0.1:<puerto>/json/list sin proxy y devuelve únicamente
+    las pestañas (type == 'page') del portal SINBA, excluyendo la interfaz local.
+    """
+    _asegurar_no_proxy_loopback()
     endpoint = f"{cdp_url.rstrip('/')}/json/list".replace("://localhost:", "://127.0.0.1:")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(endpoint, timeout=timeout) as resp:
             tabs = json.loads(resp.read().decode("utf-8"))
-        sinba_tab = None
+        if not isinstance(tabs, list):
+            tabs = []
+
+        total_pages = sum(1 for t in tabs if isinstance(t, dict) and t.get("type") == "page")
+        pestanas: list[dict[str, Any]] = []
+        idx = 0
         for t in tabs:
-            if t.get("type") == "page" and "sinba.salud.gob.mx" in (t.get("url") or ""):
-                sinba_tab = t
-                break
+            if not isinstance(t, dict) or t.get("type") != "page":
+                continue
+            url = str(t.get("url") or "").strip()
+            titulo = str(t.get("title") or "").strip()
+            if not _es_pestana_sinba(url, titulo):
+                continue
+            tid = str(t.get("id") or "").strip()
+            if not tid:
+                continue
+            idx += 1
+            indice_visual = f"Pestaña {idx}"
+            info_activa = _TAB_LOCKS.obtener_info_activa(tid)
+            ocupada = info_activa is not None
+            pestanas.append(
+                {
+                    "target_id": tid,
+                    "indice_visual": indice_visual,
+                    "numero": idx,
+                    "titulo": _limpiar_titulo_pestana(titulo, indice_visual),
+                    "url": url,
+                    "ocupada": ocupada,
+                    "estado": "capturando" if ocupada else "libre",
+                    "folio_activo": info_activa.get("folio", "") if info_activa else "",
+                }
+            )
+
         return {
             "conectado": True,
-            "sinba_abierto": sinba_tab is not None,
-            "url_sinba": sinba_tab.get("url", "") if sinba_tab else "",
-            "titulo_sinba": sinba_tab.get("title", "") if sinba_tab else "",
-            "total_pestanas": sum(1 for t in tabs if t.get("type") == "page"),
+            "pestanas": pestanas,
+            "total_sinba": len(pestanas),
+            "total_pestanas": total_pages,
+            "capturas_activas": _TAB_LOCKS.cantidad_activas(),
+            "max_paralelas": MAX_CAPTURAS_PARALELAS,
             "error": "",
         }
     except Exception as exc:
+        return {
+            "conectado": False,
+            "pestanas": [],
+            "total_sinba": 0,
+            "total_pestanas": 0,
+            "capturas_activas": _TAB_LOCKS.cantidad_activas(),
+            "max_paralelas": MAX_CAPTURAS_PARALELAS,
+            "error": str(exc),
+        }
+
+
+def verificar_edge_cdp(cdp_url: str = CDP_URL, timeout: float = 0.8) -> dict[str, Any]:
+    """Verifica rápidamente si Edge está escuchando en el puerto CDP y lista pestañas SINBA."""
+    listado = listar_pestanas_sinba(cdp_url=cdp_url, timeout=timeout)
+    if not listado["conectado"]:
         return {
             "conectado": False,
             "sinba_abierto": False,
             "url_sinba": "",
             "titulo_sinba": "",
             "total_pestanas": 0,
-            "error": str(exc),
+            "total_sinba": 0,
+            "pestanas_sinba": [],
+            "error": listado["error"],
         }
+    pestanas = listado["pestanas"]
+    primera = pestanas[0] if pestanas else None
+    return {
+        "conectado": True,
+        "sinba_abierto": primera is not None,
+        "url_sinba": primera["url"] if primera else "",
+        "titulo_sinba": primera["titulo"] if primera else "",
+        "total_pestanas": listado["total_pestanas"],
+        "total_sinba": len(pestanas),
+        "pestanas_sinba": pestanas,
+        "error": "",
+    }
 
 
 def localizar_edge_exe() -> str | None:
@@ -1004,13 +1202,58 @@ def seleccionar_cie(frame, selector: str, codigo: str) -> bool:
         return False
 
 
-def buscar_pagina_sinba(browser):
+def _obtener_target_id_pagina(context, page) -> str:
+    """Obtiene el targetId CDP exacto asociado a una Page de Playwright sin cambiar el foco."""
+    cdp_session = None
+    try:
+        cdp_session = context.new_cdp_session(page)
+        info = cdp_session.send("Target.getTargetInfo")
+        target_info = info.get("targetInfo") if isinstance(info, dict) else {}
+        return str((target_info or {}).get("targetId") or "").strip()
+    except Exception:
+        return ""
+    finally:
+        if cdp_session is not None:
+            try:
+                cdp_session.detach()
+            except Exception:
+                pass
+
+
+def buscar_pagina_sinba(browser, target_id: str | None = None):
+    """
+    Localiza exactamente la página de Playwright asociada al target_id elegido
+    (o la primera pestaña SINBA abierta si target_id es None), sin alterar el foco
+    de otras pestañas ni depender de pages[0].
+    """
+    tid_buscado = (target_id or "").strip()
     for context in browser.contexts:
         for page in context.pages:
-            if "sinba.salud.gob.mx" in page.url:
-                return page
-    raise RuntimeError(
-        "No se encontró ninguna pestaña abierta con sinba.salud.gob.mx en Edge (puerto 9222)."
+            try:
+                url = page.url or ""
+            except Exception:
+                continue
+            if _es_url_local_o_interna(url):
+                continue
+            if tid_buscado:
+                page_tid = _obtener_target_id_pagina(context, page)
+                if page_tid == tid_buscado:
+                    return page
+            else:
+                try:
+                    titulo = page.title() or ""
+                except Exception:
+                    titulo = ""
+                if _es_pestana_sinba(url, titulo):
+                    return page
+
+    if tid_buscado:
+        raise PestanaNoEncontradaError(
+            "La pestaña de SINBA seleccionada ya no existe o fue cerrada en Microsoft Edge. "
+            "Actualice el selector de pestañas y elija otra pestaña disponible."
+        )
+    raise PestanaNoEncontradaError(
+        "No se encontró ninguna pestaña abierta del portal SINBA en Microsoft Edge (puerto 9222)."
     )
 
 
@@ -1877,6 +2120,52 @@ def _resolver_alta_por(valor_raw: str) -> str:
     return valor_raw.strip().upper()
 
 
+def resolver_pestana_destino(
+    cdp_url: str = CDP_URL,
+    target_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Valida conectividad CDP y determina la pestaña SINBA exacta a utilizar.
+    Si target_id no se especifica, selecciona automáticamente la primera pestaña SINBA libre.
+    """
+    listado = listar_pestanas_sinba(cdp_url=cdp_url, timeout=1.5)
+    if not listado["conectado"]:
+        raise RuntimeError(
+            "No se pudo conectar a Microsoft Edge en http://127.0.0.1:9222. "
+            "Inicie Microsoft Edge con depuración remota e ingrese a SINBA."
+        )
+    pestanas = listado["pestanas"]
+    if not pestanas:
+        raise PestanaNoEncontradaError(
+            "Microsoft Edge está activo en el puerto 9222, pero no se encontró ninguna pestaña abierta de SINBA."
+        )
+
+    tid = (target_id or "").strip()
+    if tid:
+        for p in pestanas:
+            if p["target_id"] == tid:
+                if p["ocupada"]:
+                    raise PestanaOcupadaError(
+                        f"{p['indice_visual']} ya está ejecutando una captura en curso. "
+                        "Seleccione otra pestaña disponible o espere a que finalice."
+                    )
+                return p
+        raise PestanaNoEncontradaError(
+            "La pestaña de SINBA seleccionada ya fue cerrada o no está disponible. "
+            "Actualice la lista y seleccione otra pestaña."
+        )
+
+    # Sin target_id explícito: priorizar la primera pestaña SINBA libre
+    for p in pestanas:
+        if not p["ocupada"]:
+            return p
+
+    raise PestanaOcupadaError(
+        "Todas las pestañas abiertas de SINBA se encuentran actualmente en captura. "
+        "Espere a que termine una o abra una pestaña adicional de SINBA."
+    )
+
+
 def llenar_expediente_en_edge(
     exp: dict[str, Any],
     cdp_url: str = CDP_URL,
@@ -1884,50 +2173,88 @@ def llenar_expediente_en_edge(
     incluir_paciente: bool = True,
     reanudar_desde_paciente: bool = False,
     guardar_json_actual: bool = True,
+    target_id: str | None = None,
+    on_pestana_adquirida: Any = None,
 ) -> dict[str, Any]:
     """
-    Llena el formulario activo de SINBA en Edge (--remote-debugging-port=9222):
-      - Si incluir_paciente=True (Beta): ejecuta Pasos A/B/C/D de Paciente con parada segura
-        si no aparece, es ambiguo o faltan datos obligatorios (sin inventar datos).
-      - Si incluir_paciente=False: omite completamente el modal de Paciente.
-      - Selecciona profesional (priorizando CURP).
+    Llena el formulario activo de SINBA en la pestaña exacta (target_id) de Microsoft Edge:
+      - Bloqueo independiente por target_id (permite hasta 2 capturas simultáneas en pestañas distintas).
+      - No cambia el foco de otras pestañas abiertas ni depende de pages[0].
+      - Si incluir_paciente=True: ejecuta Pasos A/B/C/D con parada segura si faltan datos.
       - Usa el folio de Estadística calculado (MM+AA+0+consecutivo.zfill(3)), nunca el del PDF.
-      - Usa los valores reales extraídos de cada hoja PDF.
       - OMITE Procedimientos, Medicamentos y Médicos (Especialidad).
       - NUNCA presiona #bt_guardar.
     """
     if guardar_json_actual:
-        try:
-            data_bytes = json.dumps(exp, indent=2, ensure_ascii=False).encode("utf-8")
-            fd, tmp_name = tempfile.mkstemp(dir=str(BASE_DIR), prefix=".exp_", suffix=".tmp")
+        with _EXP_FILE_LOCK:
             try:
-                with os.fdopen(fd, "wb") as f_tmp:
-                    f_tmp.write(data_bytes)
-                    f_tmp.flush()
-                os.replace(tmp_name, EXPEDIENTE_PATH)
-            except Exception:
+                data_bytes = json.dumps(exp, indent=2, ensure_ascii=False).encode("utf-8")
+                fd, tmp_name = tempfile.mkstemp(dir=str(BASE_DIR), prefix=".exp_", suffix=".tmp")
                 try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-        except Exception:
-            pass
+                    with os.fdopen(fd, "wb") as f_tmp:
+                        f_tmp.write(data_bytes)
+                        f_tmp.flush()
+                    os.replace(tmp_name, EXPEDIENTE_PATH)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
 
     fijos = exp.get("valores_fijos") if isinstance(exp.get("valores_fijos"), dict) else {}
     revision_manual: list[str] = []
 
-    with _EDGE_LOCK:
-        estado_edge = verificar_edge_cdp(cdp_url)
-        if not estado_edge["conectado"]:
+    folio_prelim = str(exp.get("folio") or "").strip()
+    tid_solicitado = (target_id or "").strip()
+    if tid_solicitado:
+        pestana_dest = resolver_pestana_destino(cdp_url=cdp_url, target_id=tid_solicitado)
+        resolved_tid = pestana_dest["target_id"]
+        indice_visual = pestana_dest["indice_visual"]
+        _TAB_LOCKS.adquirir(resolved_tid, folio=folio_prelim, indice_visual=indice_visual)
+    else:
+        # Sin target_id explícito: intentar adquirir de forma atómica la primera pestaña SINBA libre
+        listado_tabs = listar_pestanas_sinba(cdp_url=cdp_url, timeout=1.5)
+        if not listado_tabs["conectado"]:
             raise RuntimeError(
                 "No se pudo conectar a Microsoft Edge en http://127.0.0.1:9222. "
                 "Inicie Microsoft Edge con depuración remota e ingrese a SINBA."
             )
-        if not estado_edge["sinba_abierto"]:
-            raise RuntimeError(
-                "Microsoft Edge está activo en el puerto 9222, pero no se encontró ninguna pestaña con sinba.salud.gob.mx."
+        pestanas_disp = listado_tabs["pestanas"]
+        if not pestanas_disp:
+            raise PestanaNoEncontradaError(
+                "Microsoft Edge está activo en el puerto 9222, pero no se encontró ninguna pestaña abierta de SINBA."
             )
+        pestana_dest = None
+        for cand in pestanas_disp:
+            if cand.get("ocupada"):
+                continue
+            try:
+                _TAB_LOCKS.adquirir(
+                    cand["target_id"],
+                    folio=folio_prelim,
+                    indice_visual=cand["indice_visual"],
+                )
+                pestana_dest = cand
+                break
+            except PestanaOcupadaError:
+                continue
+        if pestana_dest is None:
+            raise PestanaOcupadaError(
+                "Todas las pestañas abiertas de SINBA se encuentran actualmente en captura. "
+                "Espere a que termine una o abra una pestaña adicional de SINBA."
+            )
+        resolved_tid = pestana_dest["target_id"]
+        indice_visual = pestana_dest["indice_visual"]
 
+    pestana_etiqueta = f"{indice_visual} [{resolved_tid[:8]}]"
+    try:
+        if callable(on_pestana_adquirida):
+            try:
+                on_pestana_adquirida(pestana_dest, pestana_etiqueta)
+            except Exception:
+                pass
         cdp_directo = cdp_url.replace("://localhost:", "://127.0.0.1:")
         _asegurar_no_proxy_loopback()
         with sync_playwright() as p:
@@ -1946,8 +2273,9 @@ def llenar_expediente_en_edge(
                 raise RuntimeError(
                     f"No se pudo establecer conexión CDP estable con Microsoft Edge: {ultimo_error}"
                 ) from ultimo_error
-            page = buscar_pagina_sinba(browser)
-            page.bring_to_front()
+
+            # Operar exactamente sobre el target_id seleccionado sin robar el foco de otras pestañas
+            page = buscar_pagina_sinba(browser, target_id=resolved_tid)
             frame = page.frame_locator("iframe").first
 
             # 0. Apartado de Paciente (Beta) o Reanudación tras intervención humana
@@ -1968,6 +2296,9 @@ def llenar_expediente_en_edge(
                     return {
                         "ok": False,
                         "pausado_en_paciente": True,
+                        "target_id": resolved_tid,
+                        "indice_visual": indice_visual,
+                        "pestana_edge": pestana_etiqueta,
                         "timestamp": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
                         "estado_paciente": paciente_res.get("estado_paciente", "Requiere atención en Paciente"),
                         "paso_paciente": paciente_res.get("paso", ""),
@@ -2106,6 +2437,33 @@ def llenar_expediente_en_edge(
             except Exception:
                 pass
 
+            # Aviso de diagnósticos adicionales (hasta 5 códigos CIE-10) para captura manual
+            diags_exp = exp.get("diagnosticos") if isinstance(exp.get("diagnosticos"), list) else []
+            if len(diags_exp) > 1:
+                extras_cie = [
+                    f"{str(d.get('codigo') or '').strip().upper()}"
+                    + (f" ({str(d.get('descripcion') or '').strip()[:45]})" if d.get("descripcion") else "")
+                    for d in diags_exp[1:5]
+                    if isinstance(d, dict) and str(d.get("codigo") or "").strip()
+                ]
+                if extras_cie:
+                    revision_manual.append(
+                        f"Múltiples diagnósticos ({len(diags_exp)} códigos): capturar manualmente en SINBA "
+                        f"los diagnósticos adicionales -> {'; '.join(extras_cie)}."
+                    )
+
+            # Aviso si se trata de paciente desconocido/inconsciente ("NN") con campos pendientes
+            if exp.get("es_paciente_desconocido"):
+                pend_nn = exp.get("campos_pendientes_confirmar") or []
+                if pend_nn:
+                    revision_manual.append(
+                        f"Perfil Paciente NN / Desconocido activo: confirmar manualmente ({len(pend_nn)} campo(s) marcados en amarillo) antes de guardar."
+                    )
+                else:
+                    revision_manual.append(
+                        "Perfil Paciente NN / Desconocido activo: verificar datos administrativos en SINBA antes de guardar."
+                    )
+
             # 5. Causa externa (solo si CIE-10 inicia con S, T, U o V)
             causa_externa_aplicada = False
             ce_llenados: list[str] = []
@@ -2135,6 +2493,9 @@ def llenar_expediente_en_edge(
             return {
                 "ok": True,
                 "pausado_en_paciente": False,
+                "target_id": resolved_tid,
+                "indice_visual": indice_visual,
+                "pestana_edge": pestana_etiqueta,
                 "timestamp": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
                 "folio_aplicado": folio_final,
                 "paciente_paso": paciente_res.get("paso", "OMITIDO"),
@@ -2155,10 +2516,12 @@ def llenar_expediente_en_edge(
                 "causa_externa_aplicada": causa_externa_aplicada,
                 "revision_manual": revision_manual,
                 "mensaje": (
-                    f"Folio {folio_final} llenado en Edge (detenido antes de #bt_guardar). "
-                    "Revisa el formulario en SINBA y guarda manualmente."
+                    f"Folio {folio_final} capturado en {indice_visual} (detenido antes de #bt_guardar). "
+                    "Revise el formulario en SINBA y guarde manualmente."
                 ),
             }
+    finally:
+        _TAB_LOCKS.liberar(resolved_tid)
 
 
 def main():
