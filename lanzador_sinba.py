@@ -355,7 +355,7 @@ class LanzadorSinbaApp:
         self.root.protocol("WM_DELETE_WINDOW", self.confirmar_salida)
 
         self._construir_interfaz()
-        self._centrar_ventana(440, 326)
+        self._centrar_ventana(496, 348)
 
         # Iniciar Microsoft Edge (puerto 9222) + servicio FastAPI + verificación de puerto
         threading.Thread(target=self._iniciar_edge_y_esperar, daemon=True).start()
@@ -396,7 +396,7 @@ class LanzadorSinbaApp:
         tk.Label(
             header,
             text=f"BETA · v{self.version}" if es_beta else f"v{self.version}",
-            font=("Consolas", 8.5, "bold"),
+            font=("Consolas", 8, "bold"),
             fg="#92400E" if es_beta else "#0F2942",
             bg="#FEF3C7" if es_beta else "#EBF1F8",
             padx=8,
@@ -485,7 +485,7 @@ class LanzadorSinbaApp:
             btn_row,
             text=f"Empaquetar .zip beta (Escritorio)" if es_beta else "Generar paquete .zip limpio",
             command=self.empaquetar_zip_beta,
-            font=("Segoe UI", 8.5),
+            font=("Segoe UI", 9),
             bg="#F1F5F9",
             fg="#334155",
             activebackground="#E2E8F0",
@@ -511,11 +511,13 @@ class LanzadorSinbaApp:
 
     def _centrar_ventana(self, width: int, height: int) -> None:
         self.root.update_idletasks()
+        eff_w = max(width, self.root.winfo_reqwidth())
+        eff_h = max(height, self.root.winfo_reqheight())
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x = max(20, sw - width - 36)
-        y = max(20, sh - height - 80)
-        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        x = max(20, sw - eff_w - 36)
+        y = max(20, sh - eff_h - 80)
+        self.root.geometry(f"{eff_w}x{eff_h}+{x}+{y}")
 
     def _actualizar_estado(self, texto: str, color_dot: str = "#0D9488") -> None:
         if self._closing:
