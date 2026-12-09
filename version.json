@@ -1,6 +1,6 @@
 {
-  "version": "1.3.0-beta.2",
+  "version": "1.3.0-beta.1",
   "canal": "beta",
-  "fecha": "2026-12-08",
-  "notas": "Compilación beta 1.3 (Fase 2): detección inteligente de múltiples pestañas de SINBA en Microsoft Edge, bloqueo independiente por target_id para capturas paralelas y selector compacto de pestaña destino"
+  "fecha": "2026-12-09",
+  "notas": "Compilación cerrada 1.3.0-beta.1: historial SQLite local (WAL), soporte multi-pestaña Microsoft Edge en paralelo, alertas clínicas de múltiples diagnósticos, perfil rápido Paciente NN, carpeta opcional PDF_Hojas_Urgencias y empaquetador .zip beta"
 }

@@ -77,11 +77,17 @@ const state = {
   lastFolioCheck: null,
   pendingDupContext: null,
   canal: "beta",
-  versionLocal: "1.3.0-beta.2",
+  versionLocal: "1.3.0-beta.1",
   dbArchivo: "historial_folios_beta.db",
   sinbaTabs: [],
   selectedTargetId: "",
   capturasActivas: 0,
+  carpetaUrgencias: {
+    ruta: "",
+    existe: false,
+    total_archivos: 0,
+    total_registrados_db: 0,
+  },
 };
 
 let _folioCheckTimer = null;
@@ -327,7 +333,7 @@ function syncBuildChannelUI(versionStr, canalStr = "", dbArchivo = "") {
   const betaTag = $("brand-beta-tag");
   if (betaTag) {
     if (canal === "beta" || ver.toLowerCase().includes("beta")) {
-      betaTag.textContent = verTxt;
+      betaTag.textContent = `BETA · ${verTxt}`;
       betaTag.title = `Compilación beta aislada · Base local ${state.dbArchivo || "historial_folios_beta.db"}`;
       betaTag.classList.remove("hidden");
     } else {
@@ -609,12 +615,36 @@ async function refreshSinbaTabs(showFeedback = false) {
   }
 }
 
+function renderUrgenciasFolderBadge(info = null) {
+  if (info && typeof info === "object") {
+    state.carpetaUrgencias = {
+      ruta: info.ruta || state.carpetaUrgencias.ruta || "",
+      existe: Boolean(info.existe ?? true),
+      total_archivos: Number(info.total_archivos || 0),
+      total_registrados_db: Number(info.total_registrados_db || 0),
+    };
+  }
+  const badge = $("urgencias-folder-count");
+  const btn = $("btn-read-urgencias-folder");
+  const n = state.carpetaUrgencias.total_archivos;
+  if (badge) {
+    badge.textContent = n === 1 ? "1 PDF" : `${n} PDFs`;
+    badge.className = `badge mono ${n > 0 ? "badge-done" : "badge-neutral"}`;
+  }
+  if (btn && state.carpetaUrgencias.ruta) {
+    btn.title = `Carpeta: ${state.carpetaUrgencias.ruta} (${n} archivo(s) PDF disponibles)`;
+  }
+}
+
 async function refreshStatus() {
   try {
     const data = await apiFetch("/api/status");
     if (data.catalogos) state.catalogos = data.catalogos;
     if (data.version_info) {
       syncBuildChannelUI(data.version_info.version, data.version_info.canal, data.folio_db?.db_archivo);
+    }
+    if (data.carpeta_urgencias) {
+      renderUrgenciasFolderBadge(data.carpeta_urgencias);
     }
     state.capturasActivas = Number(data.capturas_activas || 0);
     if (Array.isArray(data.pestanas_sinba)) {
@@ -786,11 +816,15 @@ function renderTable() {
     if (state.filter === "alertas") {
       const hasWarnOrErr = (r.alertas || []).some((a) => a.nivel === "error" || a.nivel === "warning");
       if (!hasWarnOrErr) return false;
+    } else if (state.filter === "especiales") {
+      const esEspecial = Boolean(r.tiene_multiples_diagnosticos || r.es_paciente_desconocido || r.posible_paciente_nn);
+      if (!esEspecial) return false;
     } else if (state.filter !== "todos" && r.estado !== state.filter) {
       return false;
     }
     if (!q) return true;
-    const hay = `${r.folio} ${r.consecutivo} ${r.paciente} ${r.medico} ${r.curp_medico} ${r.cie10} ${r.descripcion_cie} ${r.tipo_urgencia} ${r.tipo_cama} ${r.alta_por}`.toUpperCase();
+    const extraDiags = (r.diagnosticos || []).map((d) => `${d.codigo || ""} ${d.descripcion || ""}`).join(" ");
+    const hay = `${r.folio} ${r.consecutivo} ${r.paciente} ${r.medico} ${r.curp_medico} ${r.cie10} ${r.descripcion_cie} ${extraDiags} ${r.tipo_urgencia} ${r.tipo_cama} ${r.alta_por}`.toUpperCase();
     return hay.includes(q);
   });
 
@@ -825,6 +859,32 @@ function renderTable() {
       const domBadge = r.domicilio_completo
         ? ""
         : `<span class="badge badge-warn" title="Datos de domicilio incompletos en PDF: ${escapeHtml((r.domicilio_faltantes || []).join(", "))}">Dom. incompleto</span>`;
+
+      const pendNN = Array.isArray(r.campos_pendientes_confirmar) ? r.campos_pendientes_confirmar : [];
+      let nnBadgeHtml = "";
+      if (r.es_paciente_desconocido) {
+        nnBadgeHtml = `<span class="badge badge-warn" title="Perfil Paciente NN / Desconocido activo (${pendNN.length} campo(s) en amarillo por confirmar)">Paciente NN${pendNN.length ? ` · ${pendNN.length} por confirmar` : ""}</span>`;
+      } else if (r.posible_paciente_nn) {
+        nnBadgeHtml = `<button type="button" class="btn-mini-folio is-omit" data-act="apply-nn" data-id="${escapeHtml(r.id)}" title="Aplicar perfil administrativo estándar para paciente NN / inconsciente">Aplicar perfil NN</button>`;
+      }
+      const hashPrevBadge = r.ya_registrado_hash_db
+        ? `<span class="badge badge-navy" title="Coincidencia hash_pdf en SQLite (folio previo ${escapeHtml(r.folio_previo_db || "—")})">Hash en SQLite (${escapeHtml(r.folio_previo_db || "previo")})</span>`
+        : "";
+
+      const diagsList = Array.isArray(r.diagnosticos) ? r.diagnosticos : [];
+      const hasMultiDx = diagsList.length > 1;
+      const multiDxBadgeHtml = hasMultiDx
+        ? `<span class="badge badge-multi-dx" title="Expediente con ${diagsList.length} diagnósticos CIE-10. Capture todos en SINBA para no omitir secundarios.">⚠ ${diagsList.length} diagnósticos</span>`
+        : "";
+      const multiDxChipsHtml = hasMultiDx
+        ? `<div class="multi-dx-chips">${diagsList
+            .slice(1, 5)
+            .map(
+              (d, idxD) =>
+                `<span class="dx-chip" title="Diagnóstico #${idxD + 2}: ${escapeHtml(d.codigo)} — ${escapeHtml(d.descripcion || "Sin descripción")}">+${idxD + 2} ${escapeHtml(d.codigo)}</span>`
+            )
+            .join("")}</div>`
+        : "";
 
       const pauseHintHtml =
         isPausedManual && r.motivo_pausa_paciente
@@ -885,7 +945,7 @@ function renderTable() {
         : "";
 
       return `
-        <tr data-id="${escapeHtml(r.id)}" class="${isSelected ? "selected-row" : ""} ${isFilled ? "row-filled" : ""} ${isPausedManual ? "row-manual" : ""}">
+        <tr data-id="${escapeHtml(r.id)}" class="${isSelected ? "selected-row" : ""} ${isFilled ? "row-filled" : ""} ${isPausedManual ? "row-manual" : ""} ${r.es_paciente_desconocido && pendNN.length ? "row-nn-pending" : ""} ${hasMultiDx ? "row-multi-dx" : ""}">
           <td class="mono">${escapeHtml(r.pagina)}</td>
           <td>
             <div class="folio-cell">
@@ -920,6 +980,8 @@ function renderTable() {
               ${curpBadge}
               ${r.tiene_curp_valida ? `<span class="curp-tag">${escapeHtml(r.curp_paciente)}</span>` : ""}
               ${domBadge}
+              ${nnBadgeHtml}
+              ${hashPrevBadge}
             </div>
             <div class="doctor-line">
               <span>Médico: ${escapeHtml(r.medico || "NO REGISTRADO")}</span>
@@ -946,10 +1008,12 @@ function renderTable() {
             <div class="cie-cell">
               <div class="cie-top">
                 <span class="cie-code ${r.requiere_causa_externa ? "stuv" : ""}">${escapeHtml(r.cie10 || "—")}</span>
+                ${multiDxBadgeHtml}
                 ${ceBadge}
                 ${hvBadge}
               </div>
               <div class="cie-desc" title="${escapeHtml(r.descripcion_cie || "")}">${escapeHtml(r.descripcion_cie || "Sin descripción")}</div>
+              ${multiDxChipsHtml}
             </div>
           </td>
           <td>
@@ -1061,6 +1125,146 @@ async function handleProcessPdf() {
   } finally {
     btn.disabled = false;
     btn.innerHTML = `${svgIcon("icon-file-pdf")}<span>Procesar PDF y generar folios</span>`;
+  }
+}
+
+/* CARPETA LOCAL OPCIONAL DE URGENCIAS (Escritorio\PDF_Hojas_Urgencias) */
+async function handleReadUrgenciasFolder() {
+  const errBox = $("loader-error");
+  errBox.classList.add("hidden");
+
+  const mesVal = normalizeMesFolio($("select-mes-folio").value);
+  const anioVal = normalizeAnioFolio($("input-anio-folio").value);
+  if (!mesVal || !anioVal) {
+    errBox.textContent = "Seleccione un Mes (01 a 12) y un Año de 2 dígitos válido (ej. 26 o 25) para construir el folio.";
+    errBox.classList.remove("hidden");
+    return;
+  }
+  applyFolioPeriodUI(mesVal, anioVal, true);
+
+  const folioVal = $("input-folio-inicial").value.trim();
+  const folioNum = Number(folioVal);
+  const folioBox = document.querySelector(".folio-required-box");
+  if (!/^\d{1,4}$/.test(folioVal) || folioNum < 1 || folioNum > 9999) {
+    folioBox.classList.add("shake");
+    errBox.textContent =
+      "Capture obligatoriamente un folio consecutivo inicial válido entre 1 y 9999 antes de leer la carpeta de Urgencias.";
+    errBox.classList.remove("hidden");
+    $("input-folio-inicial").focus();
+    setTimeout(() => folioBox.classList.remove("shake"), 1200);
+    return;
+  }
+
+  const modoDuplicados = $("chk-urgencias-omitir-dup")?.checked ? "omitir" : "marcar";
+  const btn = $("btn-read-urgencias-folder");
+  btn.disabled = true;
+  try {
+    const ses = await apiFetch("/api/urgencias/leer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        folio_inicial: folioNum,
+        mes_folio: mesVal,
+        anio_folio: anioVal,
+        modo_duplicados: modoDuplicados,
+      }),
+    });
+    state.session = ses;
+    state.estadosFoliosDb = ses.estados_folios_db || {};
+    state.selectedPatientId = ses.registros[0]?.id || null;
+    applyFolioPeriodUI(ses.mes_folio || mesVal, ses.anio_folio || anioVal, true);
+    renderAll();
+    scheduleInitialFolioCheck(false);
+
+    const res = ses.resumen_carpeta || {};
+    const banner = $("urgencias-summary-banner");
+    const txt = $("urgencias-summary-text");
+    const extraDup =
+      res.paginas_omitidas_hash > 0
+        ? ` · ${res.paginas_omitidas_hash} omitida(s) por hash_pdf ya registrado en SQLite`
+        : res.paginas_marcadas_hash > 0
+        ? ` · ${res.paginas_marcadas_hash} marcada(s) por coincidencia hash_pdf en SQLite`
+        : "";
+    if (banner && txt) {
+      txt.textContent = `Carpeta Urgencias (${res.ruta || "Escritorio\\PDF_Hojas_Urgencias"}): ${res.archivos_leidos || 0} PDF(s), ${res.paginas_totales || 0} página(s) leídas, ${res.paginas_cargadas || 0} expediente(s) en lote${extraDup}.`;
+      banner.classList.remove("hidden");
+    }
+
+    showToast(
+      `Carpeta de Urgencias leída (${res.archivos_leidos || 0} PDF)`,
+      `${res.paginas_cargadas || 0} expediente(s) cargados de ${res.paginas_totales || 0} página(s)${extraDup}.`,
+      res.paginas_cargadas > 0 ? "ok" : "warn",
+      [],
+      7000
+    );
+    await refreshStatus();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function applyQuickNNProfile(patientId, activar = true, confirmarCampos = null) {
+  const payload = { activar };
+  if (Array.isArray(confirmarCampos)) {
+    payload.confirmar_campos = confirmarCampos;
+  }
+  const data = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/perfil-nn`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  state.session.registros = data.registros;
+  if (data.estados_folios_db) state.estadosFoliosDb = data.estados_folios_db;
+  renderAll();
+  if (Array.isArray(confirmarCampos)) {
+    showToast("Campos NN confirmados", "Se limpiaron las marcas amarillas pendientes de confirmación.", "ok", [], 3800);
+  } else if (activar) {
+    const pend = data.patient?.campos_pendientes_confirmar?.length || 0;
+    showToast(
+      "Perfil rápido Paciente NN activado",
+      `Se prellenaron campos administrativos estándar y se marcaron ${pend} campo(s) en amarillo para confirmar.`,
+      "warn",
+      [],
+      5500
+    );
+  } else {
+    showToast("Perfil NN desactivado", "El expediente volvió a captura ordinaria.", "info", [], 3200);
+  }
+  return data.patient;
+}
+
+async function createNewNNPatient() {
+  const mm = getSelectedMesFolio();
+  const aa = getSelectedAnioFolio();
+  const folioInputVal = Number($("input-folio-inicial")?.value || 0);
+  const payload = { mes_folio: mm, anio_folio: aa };
+  if (!(state.session.registros || []).length && Number.isInteger(folioInputVal) && folioInputVal >= 1 && folioInputVal <= 9999) {
+    payload.consecutivo = folioInputVal;
+  }
+  const data = await apiFetch("/api/session/paciente-nn", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  state.session = data;
+  state.estadosFoliosDb = data.estados_folios_db || {};
+  const created = data.patient;
+  if (created?.id) {
+    state.selectedPatientId = created.id;
+    renderAll();
+    openEditor(created.id);
+    showToast(
+      `Paciente NN agregado · Folio ${created.folio || "—"}`,
+      "Campos administrativos estándar prellenados. Revise y confirme en amarillo los datos pendientes.",
+      "warn",
+      [],
+      6000
+    );
+  } else {
+    renderAll();
   }
 }
 
@@ -1322,10 +1526,79 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
   }
 }
 
+function updateEditorMultiDxUI() {
+  const principalCode = sanitizeStr($("ed-cie10")?.value || "", 16).toUpperCase();
+  const codes = [];
+  if (principalCode) codes.push(principalCode);
+  for (let i = 2; i <= 5; i++) {
+    const c = sanitizeStr($(`ed-dx${i}-code`)?.value || "", 16).toUpperCase();
+    if (c && !codes.includes(c)) codes.push(c);
+  }
+  const total = codes.length;
+  const banner = $("ed-multi-dx-banner");
+  const box = $("ed-secondary-dx-box");
+  const countBadge = $("ed-dx-count-badge");
+  if (countBadge) {
+    countBadge.textContent = `${total} / 5`;
+    countBadge.className = `badge mono ${total > 1 ? "badge-multi-dx" : "badge-neutral"}`;
+  }
+  if (box) {
+    box.classList.toggle("has-multiple", total > 1);
+  }
+  if (banner) {
+    if (total > 1) {
+      $("ed-multi-dx-title").textContent = `Alerta clínica: ${total} diagnósticos CIE-10 detectados (${codes.join(", ")})`;
+      $("ed-multi-dx-detail").textContent =
+        "SINBA solo prellena automáticamente el diagnóstico principal. Capture los diagnósticos adicionales (#2 a #5) manualmente antes de guardar.";
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+}
+
 /* PANEL DESLIZABLE DE EDICIÓN */
 function populateEditor(p) {
   $("editor-title").textContent = `Expediente página ${p.pagina} · Folio ${p.folio || "—"}`;
   $("editor-subtitle").textContent = `${p.paciente || "SIN NOMBRE"} · ${p.archivo_pdf || ""}`;
+
+  // Perfil rápido Paciente NN / Desconocido y resaltado amarillo de campos pendientes
+  const nnBar = $("editor-nn-bar");
+  const nnBadge = $("ed-nn-badge");
+  const nnMeta = $("ed-nn-meta");
+  const btnApplyNN = $("btn-ed-apply-nn");
+  const btnConfirmNN = $("btn-ed-confirm-nn");
+  const btnClearNN = $("btn-ed-clear-nn");
+  const pendSet = new Set(Array.isArray(p.campos_pendientes_confirmar) ? p.campos_pendientes_confirmar : []);
+
+  if (nnBar) {
+    nnBar.classList.toggle("active", Boolean(p.es_paciente_desconocido));
+    if (p.es_paciente_desconocido) {
+      nnBadge.className = "badge badge-warn";
+      nnBadge.textContent = pendSet.size
+        ? `Paciente NN activo · ${pendSet.size} campo(s) por confirmar`
+        : "Paciente NN activo · Campos confirmados";
+      nnMeta.textContent = pendSet.size
+        ? "Los campos resaltados en amarillo fueron prellenados o están vacíos y requieren confirmación humana antes de guardar en SINBA."
+        : "Todos los campos administrativos marcados fueron confirmados por el operador.";
+      if (btnApplyNN) btnApplyNN.classList.toggle("hidden", pendSet.size > 0);
+      if (btnConfirmNN) btnConfirmNN.classList.toggle("hidden", pendSet.size === 0);
+      if (btnClearNN) btnClearNN.classList.remove("hidden");
+    } else {
+      nnBadge.className = p.posible_paciente_nn ? "badge badge-warn" : "badge badge-neutral";
+      nnBadge.textContent = p.posible_paciente_nn ? "Posible Paciente NN detectado" : "Caso especial · Paciente NN";
+      nnMeta.textContent =
+        "Prellene campos administrativos estándar para pacientes desconocidos o inconscientes y resalte en amarillo lo pendiente de confirmar.";
+      if (btnApplyNN) btnApplyNN.classList.remove("hidden");
+      if (btnConfirmNN) btnConfirmNN.classList.add("hidden");
+      if (btnClearNN) btnClearNN.classList.add("hidden");
+    }
+  }
+
+  document.querySelectorAll("#editor-form [data-nn-field]").forEach((fg) => {
+    const key = fg.dataset.nnField;
+    fg.classList.toggle("field-pending-confirm", Boolean(p.es_paciente_desconocido && pendSet.has(key)));
+  });
 
   $("ed-consecutivo").value = p.consecutivo || "";
   $("ed-folio").value = p.folio || "";
@@ -1391,6 +1664,16 @@ function populateEditor(p) {
 
   $("ed-cie10").value = p.cie10 || "";
   $("ed-descripcion-cie").value = p.descripcion_cie || "";
+  const diagsSec = Array.isArray(p.diagnosticos) ? p.diagnosticos.slice(1, 5) : [];
+  for (let i = 0; i < 4; i++) {
+    const num = i + 2;
+    const item = diagsSec[i] || {};
+    const codeEl = $(`ed-dx${num}-code`);
+    const descEl = $(`ed-dx${num}-desc`);
+    if (codeEl) codeEl.value = item.codigo || "";
+    if (descEl) descEl.value = item.descripcion || "";
+  }
+  updateEditorMultiDxUI();
   $("ed-hoja-violencia").value = p.hoja_violencia_lesion || "NO";
   $("ed-causa-pdf").value = p.causa_externa_pdf || "";
 
@@ -1533,8 +1816,23 @@ function closeEditor() {
 }
 
 function collectEditorPayload() {
-  const cie = sanitizeStr($("ed-cie10").value, 16).toUpperCase();
+  const cie = sanitizeStr($("ed-cie10").value, 16).toUpperCase().replace(/\./g, "");
+  const descCie = sanitizeStr($("ed-descripcion-cie").value, 350).toUpperCase();
   const esStuv = /^[STUV]/.test(cie);
+  const diagnosticos = [];
+  const vistosCie = new Set();
+  if (cie) {
+    diagnosticos.push({ codigo: cie, descripcion: descCie, principal: true });
+    vistosCie.add(cie);
+  }
+  for (let i = 2; i <= 5; i++) {
+    const c = sanitizeStr($(`ed-dx${i}-code`)?.value || "", 16).toUpperCase().replace(/\./g, "");
+    const d = sanitizeStr($(`ed-dx${i}-desc`)?.value || "", 350).toUpperCase();
+    if (c && !vistosCie.has(c)) {
+      diagnosticos.push({ codigo: c, descripcion: d, principal: diagnosticos.length === 0 });
+      vistosCie.add(c);
+    }
+  }
   return {
     consecutivo: Number($("ed-consecutivo").value || 0),
     estado: sanitizeStr($("ed-estado").value, 40),
@@ -1573,7 +1871,8 @@ function collectEditorPayload() {
     indigena: sanitizeStr($("ed-indigena").value, 50),
     afromexicano: sanitizeStr($("ed-afromexicano").value, 50),
     cie10: cie,
-    descripcion_cie: sanitizeStr($("ed-descripcion-cie").value, 350).toUpperCase(),
+    descripcion_cie: descCie,
+    diagnosticos,
     hoja_violencia_lesion: sanitizeStr($("ed-hoja-violencia").value, 10).toUpperCase(),
     causa_externa_pdf: sanitizeStr($("ed-causa-pdf").value, 300).toUpperCase(),
     causa_externa: esStuv
@@ -1727,9 +2026,79 @@ function checkFirstUseTerms() {
   }
 }
 
+/* VACIADO DE LOTE Y OFERTA DE LIMPIEZA DE CARPETA URGENCIAS */
+async function openClearBatchModal() {
+  const box = $("clear-batch-urgencias-box");
+  const chk = $("chk-clear-urgencias-folder");
+  const lbl = $("clear-batch-urgencias-label");
+  if (chk) chk.checked = false;
+  if (box) box.classList.add("hidden");
+
+  try {
+    const info = await apiFetch("/api/urgencias/carpeta");
+    renderUrgenciasFolderBadge(info);
+    if (info.total_archivos > 0 && box && lbl) {
+      lbl.textContent = `Vaciar también ${info.total_archivos} archivo(s) PDF de ${info.ruta || "Escritorio\\PDF_Hojas_Urgencias"}`;
+      box.classList.remove("hidden");
+    }
+  } catch {}
+  $("clear-batch-backdrop").classList.remove("hidden");
+}
+
+function closeClearBatchModal() {
+  $("clear-batch-backdrop").classList.add("hidden");
+}
+
+async function confirmClearBatch() {
+  const vaciarCarpeta = Boolean($("chk-clear-urgencias-folder")?.checked);
+  const btn = $("btn-confirm-clear-batch");
+  if (btn) btn.disabled = true;
+  try {
+    const qs = vaciarCarpeta ? "?vaciar_carpeta_urgencias=true" : "";
+    const ses = await apiFetch(`/api/session${qs}`, { method: "DELETE" });
+    state.session = ses;
+    state.estadosFoliosDb = ses.estados_folios_db || {};
+    state.selectedPatientId = null;
+    closeEditor();
+    closeClearBatchModal();
+    $("urgencias-summary-banner")?.classList.add("hidden");
+    renderAll();
+
+    const extra = ses.carpeta_urgencias_vaciada
+      ? ` Además se eliminaron ${ses.carpeta_urgencias_vaciada.eliminados || 0} PDF(s) de PDF_Hojas_Urgencias.`
+      : "";
+    showToast(
+      "Lote vaciado",
+      `La sesión quedó limpia para procesar un nuevo documento PDF.${extra}`,
+      "info",
+      [],
+      4500
+    );
+    await refreshStatus();
+  } catch (err) {
+    showToast("Error al vaciar el lote", err.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* FINALIZACIÓN SEGURA DE SESIÓN */
-function openExitModal() {
+async function openExitModal() {
+  const box = $("exit-urgencias-box");
+  const chk = $("chk-exit-clear-urgencias");
+  const lbl = $("exit-urgencias-label");
+  if (chk) chk.checked = false;
+  if (box) box.classList.add("hidden");
   $("exit-backdrop").classList.remove("hidden");
+
+  try {
+    const info = await apiFetch("/api/urgencias/carpeta");
+    renderUrgenciasFolderBadge(info);
+    if (info.total_archivos > 0 && box && lbl) {
+      lbl.textContent = `Vaciar también ${info.total_archivos} archivo(s) PDF de ${info.ruta || "Escritorio\\PDF_Hojas_Urgencias"} al salir`;
+      box.classList.remove("hidden");
+    }
+  } catch {}
 }
 
 function closeExitModal() {
@@ -1739,21 +2108,27 @@ function closeExitModal() {
 async function confirmShutdownSession() {
   const btnConfirm = $("btn-confirm-exit");
   const btnCancel = $("btn-cancel-exit");
+  const vaciarCarpeta = Boolean($("chk-exit-clear-urgencias")?.checked);
   btnConfirm.disabled = true;
   btnCancel.disabled = true;
 
   closeExitModal();
   const overlay = $("restart-overlay");
   $("restart-title").textContent = "Finalizando sesión...";
-  $("restart-msg").textContent =
-    "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local de forma segura.";
+  $("restart-msg").textContent = vaciarCarpeta
+    ? "Vaciando PDFs de PDF_Hojas_Urgencias, cerrando Microsoft Edge y deteniendo el servicio local de forma segura."
+    : "Cerrando la ventana de SINBA en Microsoft Edge y deteniendo el servicio local de forma segura.";
   overlay.classList.remove("hidden");
 
   try {
     await apiFetch("/api/system/shutdown", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cerrar_edge: true, detener_servidor: true }),
+      body: JSON.stringify({
+        cerrar_edge: true,
+        detener_servidor: true,
+        vaciar_carpeta_urgencias: vaciarCarpeta,
+      }),
     });
   } catch {
     // Si el servidor concluyó la conexión al instante, continuar con el cierre de pestaña
@@ -1934,7 +2309,14 @@ function initEvents() {
     );
   });
 
-  // Modal de finalización de sesión
+  // Modal de vaciado de lote y finalización de sesión
+  $("btn-close-clear-batch").addEventListener("click", closeClearBatchModal);
+  $("btn-cancel-clear-batch").addEventListener("click", closeClearBatchModal);
+  $("clear-batch-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("clear-batch-backdrop")) closeClearBatchModal();
+  });
+  $("btn-confirm-clear-batch").addEventListener("click", confirmClearBatch);
+
   $("btn-open-exit").addEventListener("click", openExitModal);
   $("btn-close-exit").addEventListener("click", closeExitModal);
   $("btn-cancel-exit").addEventListener("click", closeExitModal);
@@ -1945,6 +2327,7 @@ function initEvents() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (!$("clear-batch-backdrop").classList.contains("hidden")) closeClearBatchModal();
     if (!$("exit-backdrop").classList.contains("hidden")) closeExitModal();
     if (!$("dup-folio-backdrop").classList.contains("hidden")) closeDupFolioModal();
     if (!$("bitacora-backdrop").classList.contains("hidden")) $("bitacora-backdrop").classList.add("hidden");
@@ -1995,6 +2378,41 @@ function initEvents() {
   });
 
   $("btn-process-pdf").addEventListener("click", handleProcessPdf);
+  $("btn-read-urgencias-folder").addEventListener("click", handleReadUrgenciasFolder);
+  $("btn-dismiss-urgencias-summary").addEventListener("click", () => {
+    $("urgencias-summary-banner").classList.add("hidden");
+  });
+  $("btn-new-nn-patient").addEventListener("click", () => {
+    createNewNNPatient().catch((err) => showToast("Error al crear Paciente NN", err.message, "err"));
+  });
+
+  // Botones de perfil rápido Paciente NN dentro del editor
+  $("btn-ed-apply-nn").addEventListener("click", async () => {
+    if (!state.editingPatientId) return;
+    try {
+      await applyQuickNNProfile(state.editingPatientId, true);
+    } catch (err) {
+      showToast("Error al aplicar perfil NN", err.message, "err");
+    }
+  });
+  $("btn-ed-confirm-nn").addEventListener("click", async () => {
+    const p = getPatientById(state.editingPatientId);
+    if (!p) return;
+    try {
+      await updatePatientFields(p.id, collectEditorPayload(), true);
+      await applyQuickNNProfile(p.id, true, p.campos_pendientes_confirmar || []);
+    } catch (err) {
+      showToast("Error al confirmar campos NN", err.message, "err");
+    }
+  });
+  $("btn-ed-clear-nn").addEventListener("click", async () => {
+    if (!state.editingPatientId) return;
+    try {
+      await applyQuickNNProfile(state.editingPatientId, false);
+    } catch (err) {
+      showToast("Error al desactivar perfil NN", err.message, "err");
+    }
+  });
 
   // Selector de pestaña SINBA destino
   $("select-sinba-tab").addEventListener("change", (e) => {
@@ -2104,13 +2522,11 @@ function initEvents() {
   $("btn-audit-all").addEventListener("click", auditAllPatients);
 
   $("btn-clear-session").addEventListener("click", async () => {
-    if (!state.session.registros.length) return;
-    const ses = await apiFetch("/api/session", { method: "DELETE" });
-    state.session = ses;
-    state.selectedPatientId = null;
-    closeEditor();
-    renderAll();
-    showToast("Lote vaciado", "La sesión quedó limpia para procesar un nuevo documento PDF.", "info", [], 3000);
+    if (!state.session.registros.length && !(state.carpetaUrgencias.total_archivos > 0)) {
+      showToast("Sin lote activo", "No hay expedientes cargados ni archivos PDF en la carpeta de Urgencias.", "info", [], 3000);
+      return;
+    }
+    await openClearBatchModal();
   });
 
   // Delegación de eventos en tabla
@@ -2131,6 +2547,10 @@ function initEvents() {
       } else if (act === "folio-omit") {
         const p = getPatientById(id);
         if (p) registrarEstadoFolioSQLite(p, "OMITIDO").catch((err) => showToast("Error al omitir folio", err.message, "err"));
+      } else if (act === "apply-nn") {
+        applyQuickNNProfile(id, true)
+          .then(() => openEditor(id))
+          .catch((err) => showToast("Error al aplicar perfil NN", err.message, "err"));
       }
       return;
     }
@@ -2220,7 +2640,13 @@ function initEvents() {
       ceBox.classList.remove("active");
       $("ed-ce-status").textContent = "Causa Externa NO aplicable (CIE-10 fuera de S, T, U, V — permanecerá vacía)";
     }
+    updateEditorMultiDxUI();
   });
+
+  for (let i = 2; i <= 5; i++) {
+    const el = $(`ed-dx${i}-code`);
+    if (el) el.addEventListener("input", updateEditorMultiDxUI);
+  }
 
   $("btn-editor-save").addEventListener("click", async () => {
     if (!state.editingPatientId) return;

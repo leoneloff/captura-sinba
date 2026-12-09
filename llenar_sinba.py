@@ -2203,13 +2203,49 @@ def llenar_expediente_en_edge(
     fijos = exp.get("valores_fijos") if isinstance(exp.get("valores_fijos"), dict) else {}
     revision_manual: list[str] = []
 
-    pestana_dest = resolver_pestana_destino(cdp_url=cdp_url, target_id=target_id)
-    resolved_tid = pestana_dest["target_id"]
-    indice_visual = pestana_dest["indice_visual"]
-    pestana_etiqueta = f"{indice_visual} [{resolved_tid[:8]}]"
     folio_prelim = str(exp.get("folio") or "").strip()
+    tid_solicitado = (target_id or "").strip()
+    if tid_solicitado:
+        pestana_dest = resolver_pestana_destino(cdp_url=cdp_url, target_id=tid_solicitado)
+        resolved_tid = pestana_dest["target_id"]
+        indice_visual = pestana_dest["indice_visual"]
+        _TAB_LOCKS.adquirir(resolved_tid, folio=folio_prelim, indice_visual=indice_visual)
+    else:
+        # Sin target_id explícito: intentar adquirir de forma atómica la primera pestaña SINBA libre
+        listado_tabs = listar_pestanas_sinba(cdp_url=cdp_url, timeout=1.5)
+        if not listado_tabs["conectado"]:
+            raise RuntimeError(
+                "No se pudo conectar a Microsoft Edge en http://127.0.0.1:9222. "
+                "Inicie Microsoft Edge con depuración remota e ingrese a SINBA."
+            )
+        pestanas_disp = listado_tabs["pestanas"]
+        if not pestanas_disp:
+            raise PestanaNoEncontradaError(
+                "Microsoft Edge está activo en el puerto 9222, pero no se encontró ninguna pestaña abierta de SINBA."
+            )
+        pestana_dest = None
+        for cand in pestanas_disp:
+            if cand.get("ocupada"):
+                continue
+            try:
+                _TAB_LOCKS.adquirir(
+                    cand["target_id"],
+                    folio=folio_prelim,
+                    indice_visual=cand["indice_visual"],
+                )
+                pestana_dest = cand
+                break
+            except PestanaOcupadaError:
+                continue
+        if pestana_dest is None:
+            raise PestanaOcupadaError(
+                "Todas las pestañas abiertas de SINBA se encuentran actualmente en captura. "
+                "Espere a que termine una o abra una pestaña adicional de SINBA."
+            )
+        resolved_tid = pestana_dest["target_id"]
+        indice_visual = pestana_dest["indice_visual"]
 
-    _TAB_LOCKS.adquirir(resolved_tid, folio=folio_prelim, indice_visual=indice_visual)
+    pestana_etiqueta = f"{indice_visual} [{resolved_tid[:8]}]"
     try:
         if callable(on_pestana_adquirida):
             try:
@@ -2397,6 +2433,33 @@ def llenar_expediente_en_edge(
                     seleccionar_cie(frame, "#afeccionPrincipalReseleccionada", cie10)
             except Exception:
                 pass
+
+            # Aviso de diagnósticos adicionales (hasta 5 códigos CIE-10) para captura manual
+            diags_exp = exp.get("diagnosticos") if isinstance(exp.get("diagnosticos"), list) else []
+            if len(diags_exp) > 1:
+                extras_cie = [
+                    f"{str(d.get('codigo') or '').strip().upper()}"
+                    + (f" ({str(d.get('descripcion') or '').strip()[:45]})" if d.get("descripcion") else "")
+                    for d in diags_exp[1:5]
+                    if isinstance(d, dict) and str(d.get("codigo") or "").strip()
+                ]
+                if extras_cie:
+                    revision_manual.append(
+                        f"Múltiples diagnósticos ({len(diags_exp)} códigos): capturar manualmente en SINBA "
+                        f"los diagnósticos adicionales -> {'; '.join(extras_cie)}."
+                    )
+
+            # Aviso si se trata de paciente desconocido/inconsciente ("NN") con campos pendientes
+            if exp.get("es_paciente_desconocido"):
+                pend_nn = exp.get("campos_pendientes_confirmar") or []
+                if pend_nn:
+                    revision_manual.append(
+                        f"Perfil Paciente NN / Desconocido activo: confirmar manualmente ({len(pend_nn)} campo(s) marcados en amarillo) antes de guardar."
+                    )
+                else:
+                    revision_manual.append(
+                        "Perfil Paciente NN / Desconocido activo: verificar datos administrativos en SINBA antes de guardar."
+                    )
 
             # 5. Causa externa (solo si CIE-10 inicia con S, T, U o V)
             causa_externa_aplicada = False

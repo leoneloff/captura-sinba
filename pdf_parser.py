@@ -138,13 +138,50 @@ CURP_VALIDA_RE = re.compile(
 )
 FECHA_HORA_RE = re.compile(r"(\d{2}/\d{2}/\d{4})(?:\s+(\d{1,2}:\d{2})(?::\d{2})?)?")
 CIE_PRINCIPAL_RE = re.compile(
-    r"\b([A-Z]\d{2}[A-Z0-9]?)\s+(.+?)\s*\[PRINCIPAL\]",
+    r"\b([A-Z]\d{2}(?:\.?[A-Z0-9])?)\s+(.+?)\s*\[PRINCIPAL\]",
     re.IGNORECASE | re.DOTALL,
 )
 CIE_FALLBACK_RE = re.compile(
-    r"^\s*([A-Z]\d{2}[A-Z0-9]?)\s+([A-ZÁÉÍÓÚÑ0-9 ,.;:()/\-\[\]]{4,})",
+    r"^\s*(?:\d+[\.\)\-]\s*)?(?:DX\.?\s*\d*\s*[:\-]?\s*)?([A-Z]\d{2}(?:\.?[A-Z0-9])?)\s*(?:[-–:]\s*|\s+)([A-ZÁÉÍÓÚÑ0-9 ,.;:()/\-\[\]]{3,})",
     re.IGNORECASE,
 )
+CIE_CODE_STRICT_RE = re.compile(r"^[A-Z]\d{2}[A-Z0-9]?$")
+CIE_INLINE_SPLIT_RE = re.compile(
+    r"(?=(?<![A-Z0-9])[A-Z]\d{2}(?:\.?[A-Z0-9])?\s+(?:[-–:]\s*)?[A-ZÁÉÍÓÚÑ]{3,})"
+)
+
+MAX_DIAGNOSTICOS_CIE = 5
+
+_NN_NOMBRE_RE = re.compile(
+    r"^(?:N\.?\s*N\.?|DESCONOCID[OA](?:\s+N\.?\s*N\.?)?|NO\s+IDENTIFICAD[OA]|SIN\s+IDENTIFICAR|"
+    r"SIN\s+NOMBRE|SIN\s+DATOS|PACIENTE\s+DESCONOCID[OA]|PACIENTE\s+N\.?\s*N\.?|INCONSCIENTE|"
+    r"IGNORAD[OA]|SE\s+IGNORA|X{2,}(?:\s+X{2,})*)$",
+    re.IGNORECASE,
+)
+
+CAMPOS_PENDIENTES_NN_VALIDOS = {
+    "paciente",
+    "fecha_nacimiento",
+    "edad",
+    "sexo",
+    "entidad_nacimiento",
+    "derechohabiencia",
+    "lgbt",
+    "domicilio.entidad",
+    "domicilio.municipio",
+    "domicilio.localidad",
+    "domicilio.nombre_vialidad",
+    "domicilio.nombre_asentamiento",
+    "fecha_ingreso",
+    "hora_ingreso",
+    "tipo_urgencia",
+    "motivo_atencion",
+    "tipo_cama",
+    "alta_por",
+    "medico",
+    "cie10",
+    "descripcion_cie",
+}
 
 
 def normalizar_texto(texto: str) -> str:
@@ -571,38 +608,478 @@ def _valor_en_bloques(blocks: list[tuple], patron: str, y_min: float = 0.0, y_ma
     return ""
 
 
-def _extraer_cie_principal(blocks: list[tuple], full_text: str) -> tuple[str, str]:
+def normalizar_codigo_cie(raw: Any) -> str:
+    texto = re.sub(r"\s+", "", str(raw or "").strip().upper()).replace(".", "")
+    return texto[:10]
+
+
+def _limpiar_descripcion_cie(raw: str) -> str:
+    desc = str(raw or "")
+    desc = re.sub(r"\s*NOTAS\s*:.*$", "", desc, flags=re.IGNORECASE | re.DOTALL)
+    desc = re.sub(
+        r"\s*\[(?:PRINCIPAL|SECUNDARI[OA]|OTR[OA]|ADICIONAL|COMORBILIDAD)\]\s*",
+        " ",
+        desc,
+        flags=re.IGNORECASE,
+    )
+    desc = re.sub(r"\s+[-–:]\s*$", "", desc)
+    return limpiar_espacios(desc).upper()[:350]
+
+
+def normalizar_diagnosticos(
+    raw_list: Any,
+    cie_principal: str = "",
+    desc_principal: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Normaliza hasta 5 diagnósticos CIE-10 deduplicados manteniendo sincronizado
+    el diagnóstico principal en la posición 0.
+    """
+    cie_p = normalizar_codigo_cie(cie_principal)
+    desc_p = _limpiar_descripcion_cie(desc_principal)
+
+    items: list[dict[str, Any]] = []
+    vistos: set[str] = set()
+
+    if isinstance(raw_list, list):
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            cod = normalizar_codigo_cie(entry.get("codigo") or entry.get("cie10") or "")
+            desc = _limpiar_descripcion_cie(entry.get("descripcion") or entry.get("descripcion_cie") or "")
+            if not cod or cod in vistos:
+                continue
+            vistos.add(cod)
+            items.append(
+                {
+                    "codigo": cod,
+                    "descripcion": desc,
+                    "principal": bool(entry.get("principal")),
+                }
+            )
+            if len(items) >= MAX_DIAGNOSTICOS_CIE:
+                break
+
+    # Mover diagnóstico marcado como principal a índice 0 si existe
+    for idx, it in enumerate(items):
+        if it.get("principal") and idx > 0:
+            items.insert(0, items.pop(idx))
+            break
+
+    # Sincronizar con cie_principal / desc_principal si fueron provistos o editados
+    if cie_p:
+        if not items:
+            items.append({"codigo": cie_p, "descripcion": desc_p, "principal": True})
+        elif items[0]["codigo"] == cie_p:
+            if desc_p:
+                items[0]["descripcion"] = desc_p
+        else:
+            # Si cie_p ya estaba en otro índice, promoverlo; si es nuevo, actualizar posición 0
+            existente_idx = next((i for i, it in enumerate(items) if it["codigo"] == cie_p), None)
+            if existente_idx is not None:
+                promovido = items.pop(existente_idx)
+                if desc_p:
+                    promovido["descripcion"] = desc_p
+                items.insert(0, promovido)
+            else:
+                items[0] = {"codigo": cie_p, "descripcion": desc_p or items[0].get("descripcion", ""), "principal": True}
+    elif items and desc_p and not items[0].get("descripcion"):
+        items[0]["descripcion"] = desc_p
+
+    items = items[:MAX_DIAGNOSTICOS_CIE]
+    for i, it in enumerate(items):
+        it["principal"] = i == 0
+    return items
+
+
+def _extraer_diagnosticos_de_texto(texto: str) -> list[dict[str, Any]]:
+    if not (texto or "").strip():
+        return []
+
+    ruido_exacto = {
+        "NINGUNA",
+        "NINGUNO",
+        "X",
+        "AFECCIONES",
+        "TRATADAS",
+        "AFECCIONES TRATADAS",
+        "NOTAS",
+        "NOTAS:",
+        "NO SOBRES",
+        "NO SOBRES:",
+        "IRAS",
+        "IRAS:",
+        "EDAS",
+        "EDAS:",
+    }
+    prefijos_ignorar = (
+        "CLUES",
+        "CURP",
+        "FOLIO",
+        "SINBA",
+        "NOMBRE",
+        "FECHA",
+        "MUJER EN EDAD",
+        "SEMANAS DE GEST",
+        "CAUSA EXTERNA",
+        "LLENADO DE HOJA",
+        "ENTIDAD FEDERATIVA",
+        "MUNICIPIO",
+        "LOCALIDAD",
+        "CODIGO POSTAL",
+        "TELEFONO",
+        "MEDICO RESPONSABLE",
+        "CEDULA PROFESIONAL",
+        "ESPECIALIDAD",
+        "PROCEDIMIENTOS",
+        "MEDICAMENTOS",
+    )
+    med_re = re.compile(r"^\d+\s+[A-Z]{4,}.*\b(?:TABLETA|CAPSULA|SOLUCION|AMPOLLETA|JARABE|SUSPENSION|MG|ML)\b", re.IGNORECASE)
+
+    candidatos: list[dict[str, Any]] = []
+    vistos: set[str] = set()
+
+    # Pre-segmentar por saltos de línea y separadores explícitos ; o |
+    lineas_raw = re.split(r"[\r\n;|]+", texto)
+    segmentos: list[str] = []
+    for ln in lineas_raw:
+        ln_clean = limpiar_espacios(ln)
+        if not ln_clean:
+            continue
+        # Si vienen varios diagnósticos concatenados en una misma línea, dividir antes de cada nuevo código CIE-10
+        partes = [limpiar_espacios(p) for p in CIE_INLINE_SPLIT_RE.split(ln_clean) if limpiar_espacios(p)]
+        if len(partes) > 1:
+            segmentos.extend(partes)
+        else:
+            segmentos.append(ln_clean)
+
+    for seg in segmentos:
+        seg_norm = normalizar_texto(seg)
+        if not seg_norm or seg_norm in ruido_exacto:
+            continue
+        if any(seg_norm.startswith(pref) for pref in prefijos_ignorar):
+            continue
+        if med_re.match(seg_norm):
+            continue
+
+        es_principal = bool(re.search(r"\[PRINCIPAL\]", seg, re.IGNORECASE))
+        m = CIE_FALLBACK_RE.match(seg)
+        if not m:
+            continue
+        codigo = normalizar_codigo_cie(m.group(1))
+        if not CIE_CODE_STRICT_RE.fullmatch(codigo):
+            continue
+        desc = _limpiar_descripcion_cie(m.group(2))
+        if len(desc) < 3:
+            continue
+        if codigo in vistos:
+            if es_principal:
+                for prev in candidatos:
+                    if prev["codigo"] == codigo:
+                        prev["principal"] = True
+                        if len(desc) > len(prev["descripcion"]):
+                            prev["descripcion"] = desc
+                        break
+            continue
+        vistos.add(codigo)
+        candidatos.append(
+            {
+                "codigo": codigo,
+                "descripcion": desc,
+                "principal": es_principal,
+            }
+        )
+        if len(candidatos) >= MAX_DIAGNOSTICOS_CIE:
+            break
+
+    # Promover el diagnóstico marcado [PRINCIPAL] a la posición 0 si existe
+    for idx, it in enumerate(candidatos):
+        if it.get("principal") and idx > 0:
+            candidatos.insert(0, candidatos.pop(idx))
+            break
+    for i, it in enumerate(candidatos):
+        it["principal"] = i == 0
+    return candidatos
+
+
+def _extraer_diagnosticos(blocks: list[tuple], full_text: str) -> list[dict[str, Any]]:
+    """
+    Extrae hasta 5 códigos CIE-10 (principal + hasta 4 adicionales) de la zona
+    'AFECCIONES TRATADAS' de la Hoja Diaria de Urgencias.
+    """
     y_causa = 434.0
     for b in blocks:
         if "CAUSA EXTERNA" in normalizar_texto(b[4]):
             y_causa = b[1]
             break
 
+    y_inicio = 350.0
+    for b in blocks:
+        bn = normalizar_texto(b[4])
+        if ("MUJER EN EDAD FERTIL" in bn or "SEMANAS DE GESTACION" in bn) and 280.0 <= b[1] < y_causa:
+            y_inicio = max(y_inicio, b[3] - 2.0)
+
     candidatos_afeccion = [
         b[4]
         for b in blocks
-        if 355.0 <= b[1] < y_causa and b[0] >= 40.0
+        if y_inicio <= b[1] < y_causa and b[0] >= 40.0
     ]
     zona_texto = "\n".join(candidatos_afeccion)
+    diags = _extraer_diagnosticos_de_texto(zona_texto)
 
-    for fuente in (zona_texto, full_text):
-        m = CIE_PRINCIPAL_RE.search(fuente)
-        if m:
-            codigo = m.group(1).strip().upper()
-            desc = limpiar_espacios(m.group(2)).upper()
-            return codigo, desc
+    # Respaldo para hojas con coordenadas desplazadas o PDFs simplificados
+    if not diags and full_text:
+        texto_norm_idx = normalizar_texto(full_text)
+        corte_fin = len(full_text)
+        for marcador in ("CAUSA EXTERNA", "LLENADO DE HOJA", "MEDICAMENTOS", "PROCEDIMIENTOS", "MEDICO RESPONSABLE"):
+            pos = texto_norm_idx.find(marcador)
+            if pos >= 0:
+                corte_fin = min(corte_fin, pos)
+        corte_ini = 0
+        for marcador_ini in ("NO SOBRES:", "AFECCIONES", "DIAGNOSTICO"):
+            pos_i = texto_norm_idx.find(marcador_ini)
+            if 0 <= pos_i < corte_fin:
+                corte_ini = max(corte_ini, pos_i)
+        recorte = full_text[corte_ini:corte_fin]
+        diags = _extraer_diagnosticos_de_texto(recorte)
 
-    for linea in zona_texto.splitlines():
-        linea_clean = limpiar_espacios(linea)
-        if not linea_clean or normalizar_texto(linea_clean) in {"NINGUNA", "X", "AFECCIONES", "TRATADAS"}:
-            continue
-        m = CIE_FALLBACK_RE.match(linea_clean)
-        if m:
-            codigo = m.group(1).strip().upper()
-            desc = re.sub(r"\s*NOTAS\s*:.*$", "", m.group(2), flags=re.IGNORECASE)
-            return codigo, limpiar_espacios(desc).upper()
+        if not diags:
+            m = CIE_PRINCIPAL_RE.search(full_text)
+            if m:
+                codigo = normalizar_codigo_cie(m.group(1))
+                desc = _limpiar_descripcion_cie(m.group(2))
+                if codigo:
+                    diags = [{"codigo": codigo, "descripcion": desc, "principal": True}]
 
+    return diags[:MAX_DIAGNOSTICOS_CIE]
+
+
+def _extraer_cie_principal(blocks: list[tuple], full_text: str) -> tuple[str, str]:
+    diags = _extraer_diagnosticos(blocks, full_text)
+    if diags:
+        return diags[0]["codigo"], diags[0]["descripcion"]
     return "", ""
+
+
+def detectar_paciente_desconocido(registro: dict[str, Any]) -> bool:
+    """Detecta si el expediente corresponde a un paciente desconocido/inconsciente ('NN' / sin datos)."""
+    if registro.get("es_paciente_desconocido"):
+        return True
+    nombre = normalizar_texto(str(registro.get("paciente") or ""))
+    if not nombre:
+        return not bool(registro.get("tiene_curp_valida")) and not bool(registro.get("fecha_nacimiento"))
+    if _NN_NOMBRE_RE.fullmatch(nombre):
+        return True
+    tokens = set(re.findall(r"[A-Z]+", nombre))
+    if "DESCONOCIDO" in tokens or "DESCONOCIDA" in tokens or "INCONSCIENTE" in tokens:
+        return True
+    if nombre in {"NN", "N N", "N.N", "N.N."} or nombre.startswith("NN ") or nombre.endswith(" NN"):
+        return True
+    return False
+
+
+def aplicar_perfil_paciente_desconocido(
+    registro: dict[str, Any],
+    activar: bool = True,
+    confirmar_campos: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Activa o desactiva el perfil rápido para pacientes desconocidos/inconscientes ('NN' / sin datos):
+    - Prellena campos administrativos estándar según lineamientos SINBA.
+    - Marca en campos_pendientes_confirmar (amarillo en UI) los campos que el personal debe confirmar.
+    """
+    reg = dict(registro)
+
+    if confirmar_campos is not None:
+        confirmados = {str(c).strip() for c in confirmar_campos if str(c).strip()}
+        prev_pend = [
+            c for c in (reg.get("campos_pendientes_confirmar") or [])
+            if c in CAMPOS_PENDIENTES_NN_VALIDOS and c not in confirmados
+        ]
+        reg["campos_pendientes_confirmar"] = prev_pend
+        return aplicar_reglas_y_validar(reg)
+
+    if not activar:
+        reg["es_paciente_desconocido"] = False
+        reg["campos_pendientes_confirmar"] = []
+        return aplicar_reglas_y_validar(reg)
+
+    reg["es_paciente_desconocido"] = True
+    pendientes: list[str] = []
+
+    def _marcar(clave: str) -> None:
+        if clave in CAMPOS_PENDIENTES_NN_VALIDOS and clave not in pendientes:
+            pendientes.append(clave)
+
+    # Identificación administrativa estándar para paciente NN / inconsciente
+    nombre_act = limpiar_espacios(str(reg.get("paciente") or "")).upper()
+    if not nombre_act or detectar_paciente_desconocido({"paciente": nombre_act}):
+        reg["paciente"] = "DESCONOCIDO NN"
+    _marcar("paciente")
+
+    # Sin CURP válida para NN
+    curp_limpia, curp_ok = validar_curp_paciente(reg.get("curp_paciente", ""))
+    if not curp_ok:
+        reg["curp_paciente"] = ""
+        reg["tiene_curp_valida"] = False
+
+    if not limpiar_espacios(str(reg.get("fecha_nacimiento") or "")):
+        _marcar("fecha_nacimiento")
+    if not limpiar_espacios(str(reg.get("edad") or "")):
+        _marcar("edad")
+
+    if not limpiar_espacios(str(reg.get("sexo") or "")):
+        reg["sexo"] = "9 - SE IGNORA"
+        reg["sexo_pdf"] = "9 - SE IGNORA"
+        _marcar("sexo")
+    elif str(reg.get("sexo") or "").startswith("9"):
+        _marcar("sexo")
+
+    if not limpiar_espacios(str(reg.get("entidad_nacimiento") or "")):
+        reg["entidad_nacimiento"] = "99 - SE IGNORA"
+        _marcar("entidad_nacimiento")
+    elif str(reg.get("entidad_nacimiento") or "").startswith("99"):
+        _marcar("entidad_nacimiento")
+
+    dh_act = limpiar_espacios(str(reg.get("derechohabiencia") or "")).upper()
+    if not dh_act or dh_act.startswith("0") or dh_act.startswith("99"):
+        reg["derechohabiencia"] = "99 - SE IGNORA"
+        _marcar("derechohabiencia")
+
+    reg["lgbt"] = "9 - SE IGNORA"
+    _marcar("lgbt")
+
+    if not limpiar_espacios(str(reg.get("indigena") or "")):
+        reg["indigena"] = "2 - NO"
+    if not limpiar_espacios(str(reg.get("afromexicano") or "")):
+        reg["afromexicano"] = "2 - NO"
+    if not limpiar_espacios(str(reg.get("atencion_prehospitalaria") or "")):
+        reg["atencion_prehospitalaria"] = "2 - NO"
+    if not limpiar_espacios(str(reg.get("traslado_transitorio") or "")):
+        reg["traslado_transitorio"] = "2 - NO"
+
+    # Domicilio administrativo estándar ("SE IGNORA") marcando cada dato pendiente de confirmar
+    dom = dict(reg.get("domicilio") or {})
+    defaults_dom = {
+        "entidad": ("99 - SE IGNORA", "domicilio.entidad"),
+        "municipio": ("SE IGNORA", "domicilio.municipio"),
+        "localidad": ("SE IGNORA", "domicilio.localidad"),
+        "nombre_vialidad": ("SE IGNORA", "domicilio.nombre_vialidad"),
+        "nombre_asentamiento": ("SE IGNORA", "domicilio.nombre_asentamiento"),
+    }
+    for campo_d, (val_def, clave_pend) in defaults_dom.items():
+        actual_d = limpiar_espacios(str(dom.get(campo_d) or "")).upper()
+        if not actual_d or "IGNORA" in actual_d:
+            dom[campo_d] = val_def
+            _marcar(clave_pend)
+    if not limpiar_espacios(str(dom.get("numero_exterior") or "")):
+        dom["numero_exterior"] = "S/N"
+    reg["domicilio"] = dom
+
+    # Estancia: prellenar solo si faltan y marcar en amarillo para confirmación clínica
+    ahora = datetime.now()
+    if not limpiar_espacios(str(reg.get("fecha_ingreso") or "")):
+        reg["fecha_ingreso"] = ahora.strftime("%d/%m/%Y")
+        _marcar("fecha_ingreso")
+    if not limpiar_espacios(str(reg.get("hora_ingreso") or "")):
+        reg["hora_ingreso"] = ahora.strftime("%H:%M")
+        _marcar("hora_ingreso")
+    if (not reg.get("fecha_alta") or not reg.get("hora_alta")) and reg.get("fecha_ingreso") and reg.get("hora_ingreso"):
+        reg["fecha_alta"], reg["hora_alta"] = calcular_alta_mas_30(reg["fecha_ingreso"], reg["hora_ingreso"])
+        reg["alta_calculada_auto"] = True
+
+    if not limpiar_espacios(str(reg.get("tipo_urgencia") or "")):
+        reg["tipo_urgencia"] = "1 - URGENCIA CALIFICADA"
+        _marcar("tipo_urgencia")
+    if not limpiar_espacios(str(reg.get("motivo_atencion") or "")):
+        reg["motivo_atencion"] = "2 - MÉDICA"
+        _marcar("motivo_atencion")
+    if not limpiar_espacios(str(reg.get("tipo_cama") or "")):
+        reg["tipo_cama"] = "1 - CAMA DE OBSERVACIÓN"
+        _marcar("tipo_cama")
+    if not limpiar_espacios(str(reg.get("alta_por") or "")):
+        _marcar("alta_por")
+    if not limpiar_espacios(str(reg.get("medico") or "")):
+        _marcar("medico")
+    if not limpiar_espacios(str(reg.get("cie10") or "")):
+        _marcar("cie10")
+    if not limpiar_espacios(str(reg.get("descripcion_cie") or "")):
+        _marcar("descripcion_cie")
+
+    reg["campos_pendientes_confirmar"] = pendientes
+    return aplicar_reglas_y_validar(reg)
+
+
+def crear_registro_paciente_nn(
+    consecutivo: int,
+    mes_folio: str | int | None = None,
+    anio_folio: str | int | None = None,
+    numero_pagina: int = 1,
+) -> dict[str, Any]:
+    """Crea un expediente rápido nuevo con el perfil administrativo estándar de Paciente NN."""
+    mm, aa = resolver_mes_anio_folio(mes_folio, anio_folio)
+    base = {
+        "id": f"nn{numero_pagina}_{uuid.uuid4().hex[:8]}",
+        "pagina": numero_pagina,
+        "archivo_pdf": "Perfil rápido Paciente NN",
+        "consecutivo": int(consecutivo),
+        "mes_folio": mm,
+        "anio_folio": aa,
+        "folio": "",
+        "paciente": "DESCONOCIDO NN",
+        "curp_paciente": "",
+        "curp_paciente_raw": "",
+        "tiene_curp_valida": False,
+        "fecha_nacimiento": "",
+        "entidad_nacimiento": "99 - SE IGNORA",
+        "edad": "",
+        "edad_numero": "",
+        "edad_unidad": "AÑOS",
+        "sexo": "9 - SE IGNORA",
+        "sexo_pdf": "9 - SE IGNORA",
+        "sexo_fuente": "PDF",
+        "derechohabiencia": "99 - SE IGNORA",
+        "lgbt": "9 - SE IGNORA",
+        "domicilio": {
+            "entidad": "99 - SE IGNORA",
+            "municipio": "SE IGNORA",
+            "localidad": "SE IGNORA",
+            "codigo_postal": "",
+            "nombre_vialidad": "SE IGNORA",
+            "numero_exterior": "S/N",
+            "nombre_asentamiento": "SE IGNORA",
+            "telefono": "",
+        },
+        "medico": "",
+        "curp_medico": "",
+        "cedula_medico": "",
+        "fecha_ingreso": "",
+        "hora_ingreso": "",
+        "fecha_alta": "",
+        "hora_alta": "",
+        "alta_calculada_auto": False,
+        "tipo_urgencia": "",
+        "motivo_atencion": "",
+        "tipo_cama": "",
+        "mujer_edad_fertil": "",
+        "semanas_gestacion": "",
+        "traslado_transitorio": "2 - NO",
+        "atencion_prehospitalaria": "2 - NO",
+        "alta_por": "",
+        "indigena": "2 - NO",
+        "afromexicano": "2 - NO",
+        "cie10": "",
+        "descripcion_cie": "",
+        "diagnosticos": [],
+        "causa_externa_pdf": "",
+        "hoja_violencia_lesion": "NO",
+        "estado": "Pendiente",
+        "es_paciente_desconocido": True,
+        "campos_pendientes_confirmar": [],
+        "auditoria_ia": None,
+        "ultimo_llenado": None,
+    }
+    return aplicar_perfil_paciente_desconocido(base, activar=True)
 
 
 def _extraer_medico_y_curp(blocks: list[tuple], full_text: str) -> tuple[str, str, str]:
@@ -753,6 +1230,34 @@ def aplicar_reglas_y_validar(
         mes_folio=mm_eff,
         anio_folio=aa_eff,
     )
+
+    # Normalización de múltiples diagnósticos (hasta 5 códigos CIE-10)
+    diags_norm = normalizar_diagnosticos(
+        reg.get("diagnosticos"),
+        cie_principal=reg.get("cie10", ""),
+        desc_principal=reg.get("descripcion_cie", ""),
+    )
+    reg["diagnosticos"] = diags_norm
+    reg["total_diagnosticos"] = len(diags_norm)
+    reg["tiene_multiples_diagnosticos"] = len(diags_norm) > 1
+    if diags_norm:
+        reg["cie10"] = diags_norm[0]["codigo"]
+        if diags_norm[0]["descripcion"]:
+            reg["descripcion_cie"] = diags_norm[0]["descripcion"]
+
+    # Detección y metadatos de paciente desconocido / inconsciente ("NN")
+    es_nn = bool(reg.get("es_paciente_desconocido"))
+    reg["es_paciente_desconocido"] = es_nn
+    reg["posible_paciente_nn"] = detectar_paciente_desconocido(reg)
+    pend_raw = reg.get("campos_pendientes_confirmar")
+    if isinstance(pend_raw, list):
+        reg["campos_pendientes_confirmar"] = [
+            str(c).strip()
+            for c in dict.fromkeys(pend_raw)
+            if str(c).strip() in CAMPOS_PENDIENTES_NN_VALIDOS
+        ]
+    else:
+        reg["campos_pendientes_confirmar"] = []
 
     # Regla de Causa Externa (Capítulos S, T, U, V)
     cie10 = reg.get("cie10", "")
@@ -913,6 +1418,49 @@ def aplicar_reglas_y_validar(
             ),
         })
 
+    if reg.get("tiene_multiples_diagnosticos"):
+        cods_str = ", ".join(d["codigo"] for d in reg["diagnosticos"])
+        alertas.append({
+            "nivel": "warning",
+            "codigo": "MULTIPLES_DIAGNOSTICOS",
+            "mensaje": (
+                f"Múltiples diagnósticos detectados ({len(reg['diagnosticos'])} códigos CIE-10: {cods_str}). "
+                "Capture los diagnósticos adicionales manualmente en SINBA para no registrar solo el primero."
+            ),
+        })
+
+    if reg.get("es_paciente_desconocido"):
+        n_pend = len(reg.get("campos_pendientes_confirmar") or [])
+        alertas.append({
+            "nivel": "warning",
+            "codigo": "PACIENTE_DESCONOCIDO_NN",
+            "mensaje": (
+                f"Perfil Paciente NN / Desconocido activo ({n_pend} campo(s) marcados en amarillo para confirmar). "
+                "Verifique identidad, edad/sexo, domicilio y egreso antes de guardar en SINBA."
+            ),
+        })
+    elif reg.get("posible_paciente_nn"):
+        alertas.append({
+            "nivel": "warning",
+            "codigo": "POSIBLE_PACIENTE_NN",
+            "mensaje": (
+                "Expediente detectado como posible paciente desconocido/inconsciente ('NN'). "
+                "Puede activar el perfil rápido NN para prellenar campos administrativos estándar."
+            ),
+        })
+
+    if reg.get("ya_registrado_hash_db"):
+        fol_prev = reg.get("folio_previo_db") or "previo"
+        est_prev = reg.get("estado_previo_db") or "REGISTRADO"
+        alertas.append({
+            "nivel": "info",
+            "codigo": "HASH_PDF_YA_REGISTRADO",
+            "mensaje": (
+                f"Este documento coincide con un hash_pdf ya registrado en SQLite "
+                f"(folio {fol_prev}, estado {est_prev})."
+            ),
+        })
+
     reg["faltantes"] = faltantes
     reg["alertas"] = alertas
 
@@ -1052,8 +1600,10 @@ def extraer_pagina(page: pymupdf.Page, numero_pagina: int, consecutivo: int, arc
         fecha_alta, hora_alta = calcular_alta_mas_30(fecha_ingreso, hora_ingreso)
         alta_calculada_auto = True
 
-    # 3. Diagnóstico principal CIE-10 y descripción
-    cie10, descripcion_cie = _extraer_cie_principal(blocks, full_text)
+    # 3. Diagnóstico principal y secundarios CIE-10 (hasta 5 códigos)
+    diagnosticos = _extraer_diagnosticos(blocks, full_text)
+    cie10 = diagnosticos[0]["codigo"] if diagnosticos else ""
+    descripcion_cie = diagnosticos[0]["descripcion"] if diagnosticos else ""
 
     # 4. Causa externa y Hoja de violencia/lesión
     causa_externa_pdf = _valor_en_bloques(
@@ -1145,6 +1695,12 @@ def extraer_pagina(page: pymupdf.Page, numero_pagina: int, consecutivo: int, arc
         "afromexicano": normalizar_si_no(afromex_raw, "2 - NO"),
         "cie10": cie10,
         "descripcion_cie": descripcion_cie,
+        "diagnosticos": diagnosticos,
+        "total_diagnosticos": len(diagnosticos),
+        "tiene_multiples_diagnosticos": len(diagnosticos) > 1,
+        "es_paciente_desconocido": False,
+        "posible_paciente_nn": False,
+        "campos_pendientes_confirmar": [],
         "causa_externa_pdf": causa_externa_pdf.upper(),
         "hoja_violencia_lesion": normalizar_hoja_violencia(hoja_violencia_raw),
         "requiere_causa_externa": False,

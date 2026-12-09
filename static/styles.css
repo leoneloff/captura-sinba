@@ -135,6 +135,16 @@
   --alert-info-border: #B8C9DF;
   --alert-info-fg: #0F2942;
 
+  /* Casos especiales clínicos (Múltiples DX y Paciente NN) */
+  --nn-pending-bg: #FEF9C3;
+  --nn-pending-border: #CA8A04;
+  --nn-pending-fg: #713F12;
+  --nn-row-bg: rgba(234, 179, 8, 0.08);
+  --nn-row-bar: #CA8A04;
+  --multi-dx-bg: #FEF3C7;
+  --multi-dx-border: #D97706;
+  --multi-dx-fg: #92400E;
+
   --audit-bg: #EEF2FF;
   --audit-border: #C7D2FE;
   --fill-bg: #F0FDFA;
@@ -306,6 +316,16 @@
   --alert-info-bg: rgba(59, 130, 246, 0.14);
   --alert-info-border: rgba(96, 165, 250, 0.38);
   --alert-info-fg: #BFDBFE;
+
+  /* Casos especiales clínicos (Múltiples DX y Paciente NN - Modo Oscuro) */
+  --nn-pending-bg: rgba(234, 179, 8, 0.20);
+  --nn-pending-border: #EAB308;
+  --nn-pending-fg: #FEF08A;
+  --nn-row-bg: rgba(234, 179, 8, 0.10);
+  --nn-row-bar: #EAB308;
+  --multi-dx-bg: rgba(245, 158, 11, 0.18);
+  --multi-dx-border: #F59E0B;
+  --multi-dx-fg: #FDE68A;
 
   --audit-bg: rgba(129, 140, 248, 0.12);
   --audit-border: rgba(129, 140, 248, 0.38);
@@ -897,6 +917,277 @@ input[readonly] {
 
 .loader-actions-col {
   gap: 8px;
+}
+
+/* CARPETA OPCIONAL URGENCIAS */
+.urgencias-folder-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.btn-urgencias-folder {
+  justify-content: space-between;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+.urgencias-dup-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px !important;
+  font-weight: 500 !important;
+  color: var(--text-dim) !important;
+  cursor: pointer;
+  user-select: none;
+}
+
+.urgencias-dup-opt input[type="checkbox"] {
+  accent-color: var(--navy);
+  cursor: pointer;
+}
+
+.urgencias-summary-banner {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--alert-info-bg);
+  border: 1px solid var(--alert-info-border);
+  color: var(--alert-info-fg);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.urgencias-summary-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 200px;
+}
+
+.urgencias-clean-offer {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--alert-warn-bg);
+  border: 1px solid var(--alert-warn-border);
+  color: var(--alert-warn-fg);
+}
+
+.urgencias-clean-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.urgencias-clean-check input[type="checkbox"] {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--amber);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* BOTÓN Y PERFIL RÁPIDO PACIENTE NN / MÚLTIPLES DIAGNÓSTICOS */
+.btn-nn-quick {
+  background: var(--nn-pending-bg);
+  border-color: var(--nn-pending-border);
+  color: var(--nn-pending-fg);
+  font-weight: 700;
+}
+
+.btn-nn-quick:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.nn-profile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  flex-wrap: wrap;
+}
+
+.nn-profile-bar.active {
+  background: var(--nn-pending-bg);
+  border-color: var(--nn-pending-border);
+  border-left: 4px solid var(--nn-pending-border);
+}
+
+.nn-profile-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 210px;
+}
+
+.nn-profile-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.nn-profile-bar.active .nn-profile-meta {
+  color: var(--nn-pending-fg);
+  font-weight: 500;
+}
+
+.nn-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Resaltado amarillo de campos pendientes de confirmar (Paciente NN) */
+.field-group.field-pending-confirm label {
+  color: var(--nn-pending-fg);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.field-group.field-pending-confirm label::after {
+  content: "CONFIRMAR";
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--nn-pending-bg);
+  color: var(--nn-pending-fg);
+  border: 1px solid var(--nn-pending-border);
+}
+
+.field-group.field-pending-confirm input,
+.field-group.field-pending-confirm select {
+  background: var(--nn-pending-bg) !important;
+  border-color: var(--nn-pending-border) !important;
+  box-shadow: inset 3px 0 0 var(--nn-pending-border);
+}
+
+.badge-multi-dx {
+  background: var(--multi-dx-bg);
+  color: var(--multi-dx-fg);
+  border: 1px solid var(--multi-dx-border);
+  font-weight: 700;
+}
+
+.multi-dx-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.dx-chip {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--multi-dx-bg);
+  color: var(--multi-dx-fg);
+  border: 1px solid var(--multi-dx-border);
+}
+
+.multi-dx-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--multi-dx-bg);
+  border: 1px solid var(--multi-dx-border);
+  border-left: 4px solid var(--multi-dx-border);
+  color: var(--multi-dx-fg);
+  font-size: 12.5px;
+}
+
+.multi-dx-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.secondary-dx-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.secondary-dx-box.has-multiple {
+  border-color: var(--multi-dx-border);
+  background: var(--alert-warn-bg);
+}
+
+.secondary-dx-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  flex-wrap: wrap;
+}
+
+.secondary-dx-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sec-dx-row {
+  display: grid;
+  grid-template-columns: 22px 104px minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+}
+
+.sec-dx-num {
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+
+.sec-dx-code,
+.sec-dx-desc {
+  padding: 5px 8px !important;
+  font-size: 12px !important;
+}
+
+.patients-table tbody tr.row-nn-pending {
+  background: var(--nn-row-bg);
+  box-shadow: inset 3px 0 0 var(--nn-row-bar);
+}
+
+.patients-table tbody tr.row-multi-dx td:nth-child(6) {
+  background: rgba(245, 158, 11, 0.06);
 }
 
 .inline-error {
@@ -2417,5 +2708,8 @@ input[readonly] {
   }
   .span-2, .span-3, .section-divider, .terms-card-full {
     grid-column: span 1;
+  }
+  .sec-dx-row {
+    grid-template-columns: 22px 90px minmax(0, 1fr);
   }
 }

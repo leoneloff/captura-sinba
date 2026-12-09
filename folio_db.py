@@ -80,6 +80,20 @@ def calcular_hash_pdf(contenido: bytes) -> str:
     return hashlib.sha256(contenido).hexdigest()[:16].lower()
 
 
+def calcular_hash_pagina_pdf(hash_archivo: str, numero_pagina: int, total_paginas: int = 1) -> str:
+    """
+    Devuelve la huella operativa SHA-256 (16 hex) por expediente/página:
+    - En PDFs de 1 página coincide exactamente con el hash del archivo.
+    - En PDFs multipágina deriva una huella determinística única por página.
+    """
+    base = _sanitizar_hash_pdf(hash_archivo)
+    if not base:
+        return ""
+    if int(total_paginas) <= 1:
+        return base
+    return hashlib.sha256(f"{base}|p{int(numero_pagina)}".encode("utf-8")).hexdigest()[:16].lower()
+
+
 def validar_mes(mes: Any) -> str:
     texto = str(mes if mes is not None else "").strip()
     if not re.fullmatch(r"\d{1,2}", texto):
@@ -203,6 +217,12 @@ class FolioDB:
                     """
                     CREATE INDEX IF NOT EXISTS idx_historial_folios_estado
                     ON historial_folios (estado);
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_historial_folios_hash_pdf
+                    ON historial_folios (hash_pdf);
                     """
                 )
                 conn.execute(
@@ -541,6 +561,46 @@ class FolioDB:
             finally:
                 conn.close()
 
+    def obtener_registros_por_hashes(self, hashes: list[str]) -> dict[str, dict[str, Any]]:
+        """Consulta coincidencias operativas por hash_pdf (16 hex, cero PII)."""
+        limpios = sorted(
+            {
+                str(h or "").strip().lower()
+                for h in hashes
+                if str(h or "").strip() and _HEX_HASH_RE.fullmatch(str(h or "").strip().lower())
+            }
+        )
+        if not limpios:
+            return {}
+        with self._lock:
+            conn = self._conectar()
+            try:
+                placeholders = ",".join("?" for _ in limpios)
+                rows = conn.execute(
+                    f"""
+                    SELECT folio, mes, anio, consecutivo, estado, hash_pdf, pestana_edge, creado_en, actualizado_en
+                    FROM historial_folios
+                    WHERE hash_pdf IN ({placeholders})
+                    ORDER BY
+                        CASE estado
+                            WHEN 'CONFIRMADO' THEN 1
+                            WHEN 'PRELLENADO' THEN 2
+                            ELSE 3
+                        END,
+                        actualizado_en DESC,
+                        creado_en DESC;
+                    """,
+                    tuple(limpios),
+                ).fetchall()
+                resultado: dict[str, dict[str, Any]] = {}
+                for r in rows:
+                    h_key = str(r["hash_pdf"] or "").strip().lower()
+                    if h_key and h_key not in resultado:
+                        resultado[h_key] = dict(r)
+                return resultado
+            finally:
+                conn.close()
+
 
 _DEFAULT_DB_LOCK = threading.Lock()
 _DEFAULT_DB: FolioDB | None = None
@@ -589,6 +649,10 @@ def obtener_bitacora_reciente(limite: int = 50) -> list[dict[str, Any]]:
 
 def obtener_estados_folios(folios: list[str]) -> dict[str, dict[str, Any]]:
     return get_db().obtener_estados_folios(folios)
+
+
+def obtener_registros_por_hashes(hashes: list[str]) -> dict[str, dict[str, Any]]:
+    return get_db().obtener_registros_por_hashes(hashes)
 
 
 def registrar_evento_bitacora(
