@@ -116,7 +116,6 @@ BLOCKED_NETWORKS = (
 )
 
 _SESSION_LOCK = asyncio.Lock()
-_EDGE_FILL_LOCK = asyncio.Lock()
 _SHUTDOWN_LOCK = asyncio.Lock()
 _shutdown_in_progress = False
 _server_ref: Any = None
@@ -124,13 +123,13 @@ _exit_code_override: int | None = None
 
 
 def _leer_version_local() -> dict[str, Any]:
-    default = {"version": "1.3.0-beta.1", "canal": "beta", "fecha": "", "notas": ""}
+    default = {"version": "1.3.0-beta.2", "canal": "beta", "fecha": "", "notas": ""}
     if not VERSION_PATH.exists():
         return default
     try:
         data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            ver = str(data.get("version") or "1.3.0-beta.1").strip()
+            ver = str(data.get("version") or "1.3.0-beta.2").strip()
             canal_raw = str(data.get("canal") or "").strip().lower()
             canal = canal_raw if canal_raw in ("beta", "estable") else ("beta" if "beta" in ver.lower() else "estable")
             return {
@@ -456,6 +455,13 @@ class FillRequest(BaseModel):
     forzar_profesional: bool = False
     incluir_paciente: bool = True
     reanudar_desde_paciente: bool = False
+    target_id: Annotated[str | None, Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9_-]{4,128}$")] = None
+
+
+class CapturarRequest(FillRequest):
+    model_config = ConfigDict(extra="forbid")
+
+    patient_id: Annotated[str, Field(min_length=3, max_length=64)]
 
 
 class ChatMessage(BaseModel):
@@ -640,13 +646,44 @@ async def api_status():
         "ollama": ollama,
         "catalogos": pdf_parser.CATALOGOS,
         "pdfs_locales": _listar_pdfs_locales(),
-        "captura_en_curso": _EDGE_FILL_LOCK.locked(),
+        "captura_en_curso": llenar_sinba.hay_capturas_activas(),
+        "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
+        "pestanas_sinba": edge.get("pestanas_sinba", []),
         "version_info": _leer_version_local(),
         "folio_db": {
             "canal": db.canal,
             "db_archivo": db.db_path.name,
         },
     }
+
+
+@app.get("/api/edge/pestanas")
+async def api_edge_pestanas():
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(llenar_sinba.listar_pestanas_sinba, llenar_sinba.CDP_URL),
+            timeout=CDP_STATUS_TIMEOUT,
+        )
+    except TimeoutError:
+        return {
+            "conectado": False,
+            "pestanas": [],
+            "total_sinba": 0,
+            "total_pestanas": 0,
+            "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
+            "max_paralelas": llenar_sinba.MAX_CAPTURAS_PARALELAS,
+            "error": "Tiempo de espera agotado al listar pestañas de Microsoft Edge CDP.",
+        }
+    except Exception as exc:
+        return {
+            "conectado": False,
+            "pestanas": [],
+            "total_sinba": 0,
+            "total_pestanas": 0,
+            "capturas_activas": llenar_sinba.cantidad_capturas_activas(),
+            "max_paralelas": llenar_sinba.MAX_CAPTURAS_PARALELAS,
+            "error": str(exc),
+        }
 
 
 @app.post("/api/edge/launch")
@@ -900,13 +937,11 @@ async def _solicitar_salida_servidor_limpia(
     cerrar_edge: bool = True,
 ) -> None:
     global _exit_code_override
-    # Esperar brevemente si hay una captura Edge en curso (máx. 2.5s)
-    if _EDGE_FILL_LOCK.locked():
-        try:
-            await asyncio.wait_for(_EDGE_FILL_LOCK.acquire(), timeout=2.5)
-            _EDGE_FILL_LOCK.release()
-        except TimeoutError:
-            pass
+    # Esperar brevemente si hay capturas Edge activas en alguna pestaña (máx. 2.5s)
+    for _ in range(10):
+        if not llenar_sinba.hay_capturas_activas():
+            break
+        await asyncio.sleep(0.25)
 
     if cerrar_edge:
         try:
@@ -1530,16 +1565,11 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
     if _shutdown_in_progress:
         raise HTTPException(status_code=503, detail="El servicio está finalizando la sesión.")
 
-    if _EDGE_FILL_LOCK.locked():
-        raise HTTPException(
-            status_code=409,
-            detail="Ya hay una captura en progreso en Microsoft Edge. Espere a que concluya antes de iniciar otra.",
-        )
-
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
         _, reg = _buscar_registro(sesion, pid)
         copia_reg = dict(reg)
+        hash_pdf_sesion = str(sesion.get("hash_pdf") or "")[:16]
 
     folio_str = str(copia_reg.get("folio") or "").strip()
     if not re.fullmatch(r"\d{8}", folio_str):
@@ -1548,35 +1578,72 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             detail="El folio de Estadística debe tener exactamente 8 dígitos numéricos antes de iniciar la captura en SINBA.",
         )
 
-    async with _EDGE_FILL_LOCK:
+    mm_reg = str(copia_reg.get("mes_folio") or folio_str[:2])
+    aa_reg = str(copia_reg.get("anio_folio") or folio_str[2:4])
+    consec_reg = int(copia_reg.get("consecutivo") or int(folio_str[4:]))
+    pestana_captura_info: dict[str, Any] = {
+        "pestana_edge": "",
+        "indice_visual": "",
+        "target_id": "",
+        "folio_db_res": None,
+    }
+
+    def _on_pestana_adquirida(pestana_dest: dict[str, Any], pestana_etiqueta: str) -> None:
+        """Registra en SQLite el inicio operativo por pestaña (cero PII) al adquirir el bloqueo."""
+        pestana_captura_info["pestana_edge"] = pestana_etiqueta
+        pestana_captura_info["indice_visual"] = str(pestana_dest.get("indice_visual") or "")
+        pestana_captura_info["target_id"] = str(pestana_dest.get("target_id") or "")
         try:
-            resultado = await _run_cdp_with_timeout(
-                llenar_sinba.llenar_expediente_en_edge,
-                copia_reg,
-                llenar_sinba.CDP_URL,
-                req.forzar_profesional,
-                req.incluir_paciente,
-                req.reanudar_desde_paciente,
-                True,
-                timeout_sec=CDP_FILL_TIMEOUT,
+            pestana_captura_info["folio_db_res"] = folio_db.registrar_folio(
+                mes=mm_reg,
+                anio=aa_reg,
+                consecutivo=consec_reg,
+                estado="PRELLENADO",
+                hash_pdf=hash_pdf_sesion,
+                pestana_edge=pestana_etiqueta,
+                detalle_operativo=f"Captura iniciada en {pestana_etiqueta}.",
             )
-        except HTTPException:
-            raise
-        except RuntimeError as exc:
-            msg = str(exc)
-            low = msg.lower()
-            if "no se pudo conectar" in low or "puerto" in low or "cdp" in low:
-                raise HTTPException(status_code=503, detail=msg) from exc
-            if "pestaña" in low and "sinba" in low:
-                raise HTTPException(status_code=409, detail=msg) from exc
-            raise HTTPException(status_code=400, detail=msg) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            pass
+
+    # Bloqueo independiente por target_id administrado en llenar_sinba._TAB_LOCKS (permite 2 pestañas en paralelo)
+    try:
+        resultado = await _run_cdp_with_timeout(
+            llenar_sinba.llenar_expediente_en_edge,
+            copia_reg,
+            llenar_sinba.CDP_URL,
+            req.forzar_profesional,
+            req.incluir_paciente,
+            req.reanudar_desde_paciente,
+            True,
+            req.target_id,
+            _on_pestana_adquirida,
+            timeout_sec=CDP_FILL_TIMEOUT,
+        )
+    except HTTPException:
+        raise
+    except (
+        llenar_sinba.PestanaOcupadaError,
+        llenar_sinba.LimiteParaleloError,
+        llenar_sinba.PestanaNoEncontradaError,
+    ) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "no se pudo conectar" in low or "puerto" in low or "cdp" in low:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        if "pestaña" in low and "sinba" in low:
+            raise HTTPException(status_code=409, detail=msg) from exc
+        raise HTTPException(status_code=400, detail=msg) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    pestana_edge_final = str(resultado.get("pestana_edge") or pestana_captura_info.get("pestana_edge") or "")
 
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
         idx, reg = _buscar_registro(sesion, pid)
-        hash_pdf_sesion = str(sesion.get("hash_pdf") or "")[:16]
         if resultado.get("pausado_en_paciente"):
             reg["estado"] = "Requiere revisión manual"
             reg["_estado_manual"] = False
@@ -1592,41 +1659,74 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             reg["campos_faltantes_paciente"] = []
             reg["ultimo_llenado"] = resultado
             reg["estado_folio_db"] = "PRELLENADO"
+            if pestana_edge_final:
+                reg["pestana_edge"] = pestana_edge_final
         sesion["registros"][idx] = reg
         _guardar_sesion_atomico(sesion)
         folios_lote = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
         reg_resp = dict(reg)
         regs_resp = list(sesion["registros"])
 
-    folio_db_res = None
-    if not resultado.get("pausado_en_paciente"):
+    folio_db_res = pestana_captura_info.get("folio_db_res")
+    if resultado.get("pausado_en_paciente"):
         try:
-            mm_reg = str(reg_resp.get("mes_folio") or folio_str[:2])
-            aa_reg = str(reg_resp.get("anio_folio") or folio_str[2:4])
-            consec_reg = int(reg_resp.get("consecutivo") or int(folio_str[4:]))
-            folio_db_res = await asyncio.to_thread(
-                folio_db.registrar_folio,
-                mm_reg,
-                aa_reg,
-                consec_reg,
-                "PRELLENADO",
-                hash_pdf_sesion,
-                f"SINBA-SEUL (Edge {llenar_sinba.CDP_PORT})",
-                "Prellenado automático detenido antes de #bt_guardar.",
+            await asyncio.to_thread(
+                folio_db.registrar_evento_bitacora,
+                "WARN",
+                "CAPTURA_PAUSADA_PACIENTE",
+                folio_str,
+                f"Captura detenida en módulo Paciente en {pestana_edge_final or 'Edge'}.",
             )
         except Exception:
-            folio_db_res = None
+            pass
+    else:
+        try:
+            if folio_db_res is None:
+                folio_db_res = await asyncio.to_thread(
+                    folio_db.registrar_folio,
+                    mm_reg,
+                    aa_reg,
+                    consec_reg,
+                    "PRELLENADO",
+                    hash_pdf_sesion,
+                    pestana_edge_final or f"SINBA-SEUL (Edge {llenar_sinba.CDP_PORT})",
+                    f"Prellenado completo en {pestana_edge_final or 'Edge'} (detenido antes de #bt_guardar).",
+                )
+            else:
+                await asyncio.to_thread(
+                    folio_db.registrar_evento_bitacora,
+                    "INFO",
+                    "CAPTURA_COMPLETADA_PESTANA",
+                    folio_str,
+                    f"Prellenado finalizado en {pestana_edge_final or 'Edge'} (detenido antes de #bt_guardar).",
+                )
+        except Exception:
+            pass
 
     estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
     return {
         "ok": bool(resultado.get("ok")),
         "pausado_en_paciente": bool(resultado.get("pausado_en_paciente")),
+        "target_id": resultado.get("target_id", pestana_captura_info.get("target_id", "")),
+        "indice_visual": resultado.get("indice_visual", pestana_captura_info.get("indice_visual", "")),
+        "pestana_edge": pestana_edge_final,
         "resultado": resultado,
         "folio_db": folio_db_res,
         "estados_folios_db": estados_db,
         "patient": reg_resp,
         "registros": regs_resp,
     }
+
+
+@app.post("/api/capturar")
+async def api_capturar(req: CapturarRequest):
+    fill_req = FillRequest(
+        forzar_profesional=req.forzar_profesional,
+        incluir_paciente=req.incluir_paciente,
+        reanudar_desde_paciente=req.reanudar_desde_paciente,
+        target_id=req.target_id,
+    )
+    return await _ejecutar_llenado_edge(req.patient_id, fill_req)
 
 
 @app.post("/api/patients/{patient_id}/fill")
@@ -1640,6 +1740,7 @@ async def api_resume_patient(patient_id: str, req: FillRequest):
         forzar_profesional=req.forzar_profesional,
         incluir_paciente=True,
         reanudar_desde_paciente=True,
+        target_id=req.target_id,
     )
     return await _ejecutar_llenado_edge(patient_id, req_reanudar)
 

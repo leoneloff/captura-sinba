@@ -35,7 +35,7 @@
           <div class="brand-title-row">
             <h1 class="brand-title">Sistema de Asistencia para Captura SINBA</h1>
             <span class="brand-unit-tag">Área de Estadística</span>
-            <span class="brand-beta-tag mono" id="brand-beta-tag" title="Compilación beta aislada · Base local historial_folios_beta.db">v1.3.0-beta.1</span>
+            <span class="brand-beta-tag mono" id="brand-beta-tag" title="Compilación beta aislada · Base local historial_folios_beta.db">v1.3.0-beta.2</span>
           </div>
           <p class="brand-sub">Precisión y agilidad en el registro estadístico de Urgencias.</p>
         </div>
@@ -64,7 +64,7 @@
         <select id="select-ollama-model" class="select-compact" aria-label="Modelo local de Ollama" title="Modelo local sin conexión externa"></select>
 
         <button type="button" class="version-pill-btn" id="btn-open-updates" title="Versión instalada y gestión de actualizaciones">
-          <span id="version-pill-text">v1.3.0-beta.1</span>
+          <span id="version-pill-text">v1.3.0-beta.2</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-toggle-theme" title="Alternar entre Modo Claro y Modo Oscuro">
@@ -311,6 +311,18 @@
               </div>
             </div>
             <div class="safety-controls">
+              <div class="sinba-tab-picker" id="sinba-tab-picker" title="Seleccione la pestaña de Microsoft Edge destino para enviar la captura">
+                <label for="select-sinba-tab" class="sinba-tab-label">Pestaña SINBA destino</label>
+                <div class="sinba-tab-select-row">
+                  <select id="select-sinba-tab" class="select-compact select-sinba-tab" aria-label="Pestaña SINBA destino">
+                    <option value="">Sin pestañas SINBA abiertas</option>
+                  </select>
+                  <button type="button" class="btn btn-xs btn-secondary btn-icon-only" id="btn-refresh-tabs" title="Actualizar pestañas de SINBA abiertas en Microsoft Edge" aria-label="Actualizar pestañas SINBA">
+                    <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+                  </button>
+                  <span class="badge badge-neutral" id="sinba-tab-state-pill">En espera</span>
+                </div>
+              </div>
               <label class="toggle-beta" title="Activado: valida Paciente (CURP o Nombre y Fecha de Nacimiento) y detiene el proceso si requiere intervención manual. Desactivado: omite el módulo de Paciente.">
                 <input type="checkbox" id="chk-include-patient" checked />
                 <span class="toggle-track"></span>
@@ -407,7 +419,7 @@
           <svg class="icon-sm" aria-hidden="true"><use href="/static/icons.svg#icon-shield"></use></svg>
           <span>Términos de uso, privacidad y autoría</span>
         </button>
-        <span class="footer-version mono" id="footer-version">v1.3.0-beta.1</span>
+        <span class="footer-version mono" id="footer-version">v1.3.0-beta.2</span>
       </div>
     </footer>
   </div>
@@ -708,7 +720,7 @@
         <div class="update-info-grid">
           <div class="info-tile">
             <div class="info-tile-lbl">Versión instalada</div>
-            <div class="info-tile-val mono" id="upd-local-ver">v1.3.0-beta.1</div>
+            <div class="info-tile-val mono" id="upd-local-ver">v1.3.0-beta.2</div>
           </div>
           <div class="info-tile">
             <div class="info-tile-lbl">Versión disponible</div>

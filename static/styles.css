@@ -1353,8 +1353,40 @@ input[readonly] {
 .safety-controls {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   flex-wrap: wrap;
+}
+
+.sinba-tab-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+.sinba-tab-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.sinba-tab-select-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.select-sinba-tab {
+  max-width: 240px;
+  min-width: 170px;
+  padding: 4px 8px !important;
+  font-size: 12px !important;
 }
 
 .toggle-beta {

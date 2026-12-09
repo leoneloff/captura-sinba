@@ -1,6 +1,6 @@
 {
-  "version": "1.3.0-beta.1",
+  "version": "1.3.0-beta.2",
   "canal": "beta",
   "fecha": "2026-12-08",
-  "notas": "Compilación beta 1.3: historial local de folios en SQLite (modo WAL, sin datos clínicos), detección preventiva de duplicados y bitácora técnica operativa"
+  "notas": "Compilación beta 1.3 (Fase 2): detección inteligente de múltiples pestañas de SINBA en Microsoft Edge, bloqueo independiente por target_id para capturas paralelas y selector compacto de pestaña destino"
 }

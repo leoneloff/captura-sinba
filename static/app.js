@@ -66,7 +66,7 @@ const state = {
   ollamaConnected: null,
   autoCollapsedChatOnce: false,
   chatMessages: [],
-  busyFillId: null,
+  busyFillIds: new Set(),
   busyAuditId: null,
   updateInfo: null,
   mesFolio: "",
@@ -77,8 +77,11 @@ const state = {
   lastFolioCheck: null,
   pendingDupContext: null,
   canal: "beta",
-  versionLocal: "1.3.0-beta.1",
+  versionLocal: "1.3.0-beta.2",
   dbArchivo: "historial_folios_beta.db",
+  sinbaTabs: [],
+  selectedTargetId: "",
+  capturasActivas: 0,
 };
 
 let _folioCheckTimer = null;
@@ -504,12 +507,118 @@ async function loadBitacoraModal() {
   }
 }
 
+function formatSinbaTabOption(tab) {
+  const estadoTxt = tab.ocupada ? "En captura" : "Disponible";
+  const titCorto = (tab.titulo || "SINBA-SEUL").slice(0, 22);
+  return `${tab.indice_visual} · ${titCorto} (${estadoTxt})`;
+}
+
+function updateSelectedTabStatusPill() {
+  const pill = $("sinba-tab-state-pill");
+  if (!pill) return;
+  const tab = state.sinbaTabs.find((t) => t.target_id === state.selectedTargetId);
+  if (!tab) {
+    pill.className = "badge badge-neutral";
+    pill.textContent = state.sinbaTabs.length ? "Sin selección" : "Sin SINBA";
+    return;
+  }
+  if (tab.ocupada) {
+    pill.className = "badge badge-warn";
+    pill.textContent = tab.folio_activo ? `En captura (${tab.folio_activo})` : "En captura";
+  } else {
+    pill.className = "badge badge-done";
+    pill.textContent = "Disponible";
+  }
+}
+
+function renderSinbaTabsSelector(pestanas = null) {
+  if (Array.isArray(pestanas)) {
+    state.sinbaTabs = pestanas;
+  }
+  const sel = $("select-sinba-tab");
+  if (!sel) return;
+
+  const tabs = state.sinbaTabs || [];
+  sel.innerHTML = "";
+  if (!tabs.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Sin pestañas SINBA abiertas";
+    sel.appendChild(opt);
+    state.selectedTargetId = "";
+    updateSelectedTabStatusPill();
+    return;
+  }
+
+  for (const t of tabs) {
+    const opt = document.createElement("option");
+    opt.value = t.target_id;
+    opt.textContent = formatSinbaTabOption(t);
+    sel.appendChild(opt);
+  }
+
+  const stillExists = tabs.some((t) => t.target_id === state.selectedTargetId);
+  if (!stillExists) {
+    const firstFree = tabs.find((t) => !t.ocupada);
+    state.selectedTargetId = (firstFree || tabs[0]).target_id;
+  }
+  sel.value = state.selectedTargetId;
+  updateSelectedTabStatusPill();
+}
+
+async function refreshSinbaTabs(showFeedback = false) {
+  const btn = $("btn-refresh-tabs");
+  if (showFeedback && btn) btn.disabled = true;
+  try {
+    const data = await apiFetch("/api/edge/pestanas");
+    state.capturasActivas = Number(data.capturas_activas || 0);
+    renderSinbaTabsSelector(data.pestanas || []);
+
+    const pillSinba = $("pill-sinba");
+    if (data.conectado && data.total_sinba > 0) {
+      pillSinba.className = "status-pill ok";
+      $("pill-sinba-text").textContent =
+        data.total_sinba > 1 ? `SINBA (${data.total_sinba} pestañas)` : "SINBA activo";
+    } else if (data.conectado) {
+      pillSinba.className = "status-pill warn";
+      $("pill-sinba-text").textContent = "Sin pestaña SINBA";
+    } else {
+      pillSinba.className = "status-pill";
+      $("pill-sinba-text").textContent = "SINBA en espera";
+    }
+
+    if (showFeedback) {
+      showToast(
+        "Pestañas SINBA actualizadas",
+        data.total_sinba
+          ? `${data.total_sinba} pestaña(s) de SINBA detectada(s) en Microsoft Edge.`
+          : "No se detectaron pestañas abiertas del portal SINBA.",
+        data.total_sinba ? "ok" : "warn",
+        [],
+        3200
+      );
+    }
+    return data;
+  } catch (err) {
+    if (showFeedback) {
+      showToast("Error al consultar pestañas SINBA", err.message, "err");
+    }
+    return null;
+  } finally {
+    if (showFeedback && btn) btn.disabled = false;
+  }
+}
+
 async function refreshStatus() {
   try {
     const data = await apiFetch("/api/status");
     if (data.catalogos) state.catalogos = data.catalogos;
     if (data.version_info) {
       syncBuildChannelUI(data.version_info.version, data.version_info.canal, data.folio_db?.db_archivo);
+    }
+    state.capturasActivas = Number(data.capturas_activas || 0);
+    if (Array.isArray(data.pestanas_sinba)) {
+      renderSinbaTabsSelector(data.pestanas_sinba);
     }
 
     // Estado de Microsoft Edge CDP
@@ -527,9 +636,11 @@ async function refreshStatus() {
 
     // Estado de pestaña SINBA
     const pillSinba = $("pill-sinba");
+    const totalSinba = Number(data.edge.total_sinba || (data.pestanas_sinba || []).length || 0);
     if (data.edge.sinba_abierto) {
       pillSinba.className = "status-pill ok";
-      $("pill-sinba-text").textContent = "SINBA activo";
+      $("pill-sinba-text").textContent =
+        totalSinba > 1 ? `SINBA (${totalSinba} pestañas)` : "SINBA activo";
     } else if (data.edge.conectado) {
       pillSinba.className = "status-pill warn";
       $("pill-sinba-text").textContent = "Sin pestaña SINBA";
@@ -695,7 +806,7 @@ function renderTable() {
       const isDup = dups.has(r.folio);
       const isFilled = r.estado === "Llenado";
       const isPausedManual = Boolean(r.pausado_en_paciente) || r.estado === "Requiere revisión manual";
-      const isFilling = state.busyFillId === r.id;
+      const isFilling = state.busyFillIds.has(r.id);
       const isAuditing = state.busyAuditId === r.id;
 
       const errCount = (r.alertas || []).filter((a) => a.nivel === "error").length;
@@ -741,7 +852,8 @@ function renderTable() {
       let dbBadge = "";
       if (dbEstado) {
         const dbCls = dbEstado === "CONFIRMADO" ? "badge-done" : dbEstado === "OMITIDO" ? "badge-warn" : "badge-navy";
-        const dbTip = dbRec ? `Registrado: ${dbRec.creado_en} · Actualizado: ${dbRec.actualizado_en}` : "Estado en historial SQLite local";
+        const pestInfo = dbRec?.pestana_edge ? ` · ${dbRec.pestana_edge}` : "";
+        const dbTip = dbRec ? `Registrado: ${dbRec.creado_en} · Actualizado: ${dbRec.actualizado_en}${pestInfo}` : "Estado en historial SQLite local";
         dbBadge = `<span class="badge ${dbCls}" title="${escapeHtml(dbTip)}">SQLite: ${escapeHtml(dbEstado)}</span>`;
       }
       const dbQuickHtml =
@@ -1102,7 +1214,7 @@ async function auditAllPatients() {
   }
 }
 
-/* CAPTURA ASISTIDA EN SINBA (MICROSOFT EDGE CDP) */
+/* CAPTURA ASISTIDA EN SINBA (MICROSOFT EDGE CDP MULTI-PESTAÑA) */
 async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omitirVerificacionDuplicado = false) {
   const patient = getPatientById(patientId);
   if (!omitirVerificacionDuplicado && patient && !reanudarDesdePaciente) {
@@ -1122,15 +1234,26 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
     }
   }
 
-  state.busyFillId = patientId;
+  const targetIdElegido = ($("select-sinba-tab")?.value || state.selectedTargetId || "").trim() || null;
+
+  state.busyFillIds.add(patientId);
+  if (targetIdElegido) {
+    state.sinbaTabs = state.sinbaTabs.map((t) =>
+      t.target_id === targetIdElegido
+        ? { ...t, ocupada: true, estado: "capturando", folio_activo: patient?.folio || "" }
+        : t
+    );
+    renderSinbaTabsSelector();
+  }
   renderTable();
+
   const btnEdFill = $("btn-editor-fill");
   const btnEdResume = $("btn-editor-resume");
-  if (btnEdFill) {
+  if (btnEdFill && state.editingPatientId === patientId) {
     btnEdFill.disabled = true;
     btnEdFill.innerHTML = `${svgIcon("icon-play")}<span>${reanudarDesdePaciente ? "Reanudando..." : "Capturando en SINBA..."}</span>`;
   }
-  if (btnEdResume) btnEdResume.disabled = true;
+  if (btnEdResume && state.editingPatientId === patientId) btnEdResume.disabled = true;
 
   const forzarProfesional = $("chk-force-prof").checked;
   const incluirPaciente = $("chk-include-patient").checked;
@@ -1138,15 +1261,20 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
     ? `/api/patients/${encodeURIComponent(patientId)}/resume`
     : `/api/patients/${encodeURIComponent(patientId)}/fill`;
 
+  const payload = {
+    forzar_profesional: forzarProfesional,
+    incluir_paciente: incluirPaciente,
+    reanudar_desde_paciente: reanudarDesdePaciente,
+  };
+  if (targetIdElegido) {
+    payload.target_id = targetIdElegido;
+  }
+
   try {
     const data = await apiFetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        forzar_profesional: forzarProfesional,
-        incluir_paciente: incluirPaciente,
-        reanudar_desde_paciente: reanudarDesdePaciente,
-      }),
+      body: JSON.stringify(payload),
     });
     state.session.registros = data.registros;
     if (data.estados_folios_db) state.estadosFoliosDb = data.estados_folios_db;
@@ -1155,9 +1283,10 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
     scheduleInitialFolioCheck(false);
 
     const r = data.resultado;
+    const pestLbl = data.indice_visual || r.indice_visual || "SINBA";
     if (data.pausado_en_paciente) {
       showToast(
-        "Captura detenida en Paciente · Requiere revisión manual",
+        `Captura detenida en Paciente (${pestLbl}) · Revisión manual`,
         r.motivo_pausa || r.mensaje,
         "warn",
         r.campos_faltantes || [],
@@ -1165,7 +1294,7 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
       );
     } else {
       showToast(
-        `Folio ${r.folio_aplicado} capturado en SINBA (sin guardar)`,
+        `Folio ${r.folio_aplicado} capturado en ${pestLbl} (sin guardar)`,
         `Paciente: ${r.paciente_cabecera || r.paciente_detalle || "Omitido"} · Profesional: ${r.profesional_cabecera || r.profesional_detalle} · Detenido antes de #bt_guardar.`,
         r.revision_manual && r.revision_manual.length ? "warn" : "ok",
         r.revision_manual || [],
@@ -1173,14 +1302,22 @@ async function fillPatientInEdge(patientId, reanudarDesdePaciente = false, omiti
       );
     }
   } catch (err) {
-    showToast("Error durante la captura en SINBA", err.message, "err", [], 9000);
+    const isBusyConflict = /ocupada|captura en curso|en paralelo|cerrada/i.test(err.message || "");
+    showToast(
+      isBusyConflict ? "Pestaña SINBA ocupada o no disponible" : "Error durante la captura en SINBA",
+      err.message,
+      isBusyConflict ? "warn" : "err",
+      [],
+      9000
+    );
   } finally {
-    state.busyFillId = null;
-    if (btnEdFill) {
+    state.busyFillIds.delete(patientId);
+    if (btnEdFill && state.editingPatientId === patientId) {
       btnEdFill.disabled = false;
       btnEdFill.innerHTML = `${svgIcon("icon-play")}<span>Iniciar captura en SINBA</span>`;
     }
-    if (btnEdResume) btnEdResume.disabled = false;
+    if (btnEdResume && state.editingPatientId === patientId) btnEdResume.disabled = false;
+    await refreshSinbaTabs(false);
     renderTable();
   }
 }
@@ -1309,7 +1446,8 @@ function populateEditor(p) {
         dbRec.estado === "CONFIRMADO" ? "badge-done" : dbRec.estado === "OMITIDO" ? "badge-warn" : "badge-navy";
       edDbBadge.className = `badge ${cls}`;
       edDbBadge.textContent = `Historial SQLite: ${dbRec.estado}`;
-      edDbMeta.textContent = `Folio ${dbRec.folio} · Creado ${dbRec.creado_en}${dbRec.actualizado_en !== dbRec.creado_en ? ` · Actualizado ${dbRec.actualizado_en}` : ""}`;
+      const pestTxt = dbRec.pestana_edge ? ` · ${dbRec.pestana_edge}` : "";
+      edDbMeta.textContent = `Folio ${dbRec.folio} · Creado ${dbRec.creado_en}${dbRec.actualizado_en !== dbRec.creado_en ? ` · Actualizado ${dbRec.actualizado_en}` : ""}${pestTxt}`;
     } else {
       edDbBadge.className = "badge badge-neutral";
       edDbBadge.textContent = "Folio sin registro previo";
@@ -1857,6 +1995,15 @@ function initEvents() {
   });
 
   $("btn-process-pdf").addEventListener("click", handleProcessPdf);
+
+  // Selector de pestaña SINBA destino
+  $("select-sinba-tab").addEventListener("change", (e) => {
+    state.selectedTargetId = e.target.value || "";
+    updateSelectedTabStatusPill();
+  });
+  $("btn-refresh-tabs").addEventListener("click", () => {
+    refreshSinbaTabs(true);
+  });
 
   // Controles de barra superior
   $("btn-refresh-status").addEventListener("click", refreshStatus);

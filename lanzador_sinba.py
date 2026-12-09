@@ -38,7 +38,7 @@ def _leer_version_local() -> str:
                 return str(data["version"]).strip()
     except Exception:
         pass
-    return "1.3.0-beta.1"
+    return "1.3.0-beta.2"
 
 
 def _localizar_python_servidor() -> str:
