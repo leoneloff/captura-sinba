@@ -101,8 +101,26 @@ const TERMS_STORAGE_KEY = "sinba_terminos_aceptados";
 
 const $ = (id) => document.getElementById(id);
 
+const ASSET_VERSION = (() => {
+  try {
+    const link = document.querySelector('link[href*="/static/styles.css"]');
+    const href = link?.getAttribute("href") || "";
+    const m = href.match(/[?&]v=([^&#]+)/);
+    if (m && m[1]) return decodeURIComponent(m[1]);
+  } catch {}
+  return "1.3.0";
+})();
+
 function svgIcon(name, cls = "icon") {
-  return `<svg class="${cls}" aria-hidden="true"><use href="/static/icons.svg#${name}"></use></svg>`;
+  const size = cls.includes("icon-lg")
+    ? 22
+    : cls.includes("icon-md")
+    ? 18
+    : cls.includes("icon-sm")
+    ? 14
+    : 16;
+  const v = encodeURIComponent(ASSET_VERSION);
+  return `<svg class="${cls}" width="${size}" height="${size}" aria-hidden="true"><use href="/static/icons.svg?v=${v}#${name}"></use></svg>`;
 }
 
 function escapeHtml(str) {
@@ -137,12 +155,13 @@ function applyTheme(theme, persist = false) {
   const iconUse = $("icon-theme-toggle")?.querySelector("use");
   const textEl = $("text-theme-toggle");
   if (btn) {
+    const iconHrefBase = `/static/icons.svg?v=${encodeURIComponent(ASSET_VERSION)}`;
     if (valid === "dark") {
-      if (iconUse) iconUse.setAttribute("href", "/static/icons.svg#icon-sun");
+      if (iconUse) iconUse.setAttribute("href", `${iconHrefBase}#icon-sun`);
       if (textEl) textEl.textContent = "Modo claro";
       btn.setAttribute("aria-label", "Cambiar a Modo claro");
     } else {
-      if (iconUse) iconUse.setAttribute("href", "/static/icons.svg#icon-moon");
+      if (iconUse) iconUse.setAttribute("href", `${iconHrefBase}#icon-moon`);
       if (textEl) textEl.textContent = "Modo oscuro";
       btn.setAttribute("aria-label", "Cambiar a Modo oscuro");
     }

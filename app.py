@@ -21,12 +21,12 @@ import sys
 import tempfile
 import threading
 from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import zipfile
 
 import aiohttp
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 import pymupdf
@@ -684,9 +684,24 @@ async def _run_cdp_with_timeout(func, *args, timeout_sec: float = CDP_FILL_TIMEO
 # ---------------------------------------------------------------------------
 
 
+_STATIC_ASSET_URL_RE = re.compile(
+    r"(/static/(?:styles\.css|app\.js|theme-init\.js|icons\.svg))(?:\?v=[^\"'#\s>]+)?"
+)
+
+
 @app.get("/")
 async def root():
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    index_path = STATIC_DIR / "index.html"
+    ver_tag = quote(_leer_version_local()["version"], safe=".-_")
+    html = index_path.read_text(encoding="utf-8")
+    html = _STATIC_ASSET_URL_RE.sub(rf"\1?v={ver_tag}", html)
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 async def _adjuntar_estados_folios_db(sesion: dict[str, Any]) -> dict[str, Any]:

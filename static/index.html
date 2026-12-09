@@ -10,8 +10,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sistema de Asistencia para Captura SINBA</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230F2942'/%3E%3Cpath d='M16 8v16M8 16h16' stroke='%23FFFFFF' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <script src="/static/theme-init.js"></script>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/theme-init.js?v=1.3.0"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.0" />
 </head>
 <body>
   <!-- MARCA DE AGUA INSTITUCIONAL SUTIL Y NO INTRUSIVA (AUDITORÍA Y PROPIEDAD INTELECTUAL) -->
@@ -29,7 +29,7 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-logo" aria-hidden="true">
-          <svg class="icon-brand-svg"><use href="/static/icons.svg#icon-brand"></use></svg>
+          <svg class="icon-brand-svg" width="20" height="20" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-brand"></use></svg>
         </div>
         <div class="brand-copy">
           <div class="brand-title-row">
@@ -47,7 +47,7 @@
           <span id="pill-edge-text">Edge 9222</span>
         </div>
         <button type="button" class="btn btn-xs btn-secondary hidden" id="btn-launch-edge" title="Iniciar Microsoft Edge con depuración local en 127.0.0.1:9222">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-external"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-external"></use></svg>
           <span>Abrir Edge</span>
         </button>
 
@@ -68,37 +68,37 @@
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-toggle-theme" title="Alternar entre Modo Claro y Modo Oscuro">
-          <svg class="icon" id="icon-theme-toggle" aria-hidden="true"><use href="/static/icons.svg#icon-moon"></use></svg>
+          <svg class="icon" width="16" height="16" id="icon-theme-toggle" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-moon"></use></svg>
           <span id="text-theme-toggle">Modo oscuro</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-status" title="Actualizar estado de Microsoft Edge y asistente local">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-refresh"></use></svg>
           <span>Actualizar estado</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-open-bitacora" title="Consultar bitácora técnica local de folios (sin datos clínicos)">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-list"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-list"></use></svg>
           <span>Bitácora</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-open-reglas" title="Consultar lineamientos de captura SINBA">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-book"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-book"></use></svg>
           <span>Lineamientos</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-open-terminos-top" title="Términos de uso, privacidad y propiedad intelectual">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-shield"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-shield"></use></svg>
           <span>Términos</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-toggle-chat" title="Mostrar u ocultar el panel de Asistente Estadístico Local">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-chat"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-chat"></use></svg>
           <span>Asistente IA</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-danger-exit" id="btn-open-exit" title="Finalizar la sesión y cerrar Microsoft Edge de captura">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-logout"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-logout"></use></svg>
           <span>Finalizar sesión</span>
         </button>
       </div>
@@ -112,15 +112,15 @@
       </div>
       <div class="update-banner-actions">
         <button type="button" class="btn btn-xs btn-primary" id="btn-update-now">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-download"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-download"></use></svg>
           <span>Instalar actualización</span>
         </button>
         <button type="button" class="btn btn-xs btn-secondary" id="btn-banner-upload-zip">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-upload"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-upload"></use></svg>
           <span>Cargar paquete .zip</span>
         </button>
         <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-dismiss-update" title="Ocultar aviso" aria-label="Ocultar aviso">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
         </button>
       </div>
     </div>
@@ -203,7 +203,7 @@
                   id="btn-apply-folio-config"
                   title="Recalcular folios de los expedientes aún no capturados con este Mes, Año y consecutivo inicial"
                 >
-                  <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-refresh"></use></svg>
                   <span>Recalcular</span>
                 </button>
               </div>
@@ -217,7 +217,7 @@
                 <input type="file" id="input-pdf-file" accept=".pdf,application/pdf" hidden />
                 <div class="dropzone-content">
                   <span class="dropzone-icon" aria-hidden="true">
-                    <svg class="icon-lg"><use href="/static/icons.svg#icon-file-pdf"></use></svg>
+                    <svg class="icon-lg" width="22" height="22" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-file-pdf"></use></svg>
                   </span>
                   <div class="dropzone-text">
                     <strong id="selected-pdf-label">Arrastre un documento PDF aquí o haga clic para seleccionar</strong>
@@ -234,7 +234,7 @@
                 <option value="">— Seleccionar documento local —</option>
               </select>
               <button type="button" class="btn btn-primary btn-full" id="btn-process-pdf">
-                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-file-pdf"></use></svg>
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-file-pdf"></use></svg>
                 <span>Procesar PDF y generar folios</span>
               </button>
               <div class="urgencias-folder-box">
@@ -244,7 +244,7 @@
                   id="btn-read-urgencias-folder"
                   title="Leer automáticamente uno o varios PDFs (incluyendo multipágina) desde Escritorio\PDF_Hojas_Urgencias"
                 >
-                  <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-folder"></use></svg>
+                  <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-folder"></use></svg>
                   <span>Leer carpeta de Urgencias</span>
                   <span class="badge badge-navy mono" id="urgencias-folder-count">0 PDF</span>
                 </button>
@@ -257,23 +257,23 @@
           </div>
           <div class="urgencias-summary-banner hidden" id="urgencias-summary-banner" role="status">
             <div class="urgencias-summary-copy">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-folder"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-folder"></use></svg>
               <span id="urgencias-summary-text"></span>
             </div>
             <button type="button" class="btn btn-xs btn-ghost" id="btn-dismiss-urgencias-summary" aria-label="Ocultar resumen">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
             </button>
           </div>
           <div class="folio-dup-banner hidden" id="folio-dup-banner" role="alert">
             <div class="folio-dup-info">
-              <svg class="icon-md folio-dup-icon" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+              <svg class="icon-md folio-dup-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-alert"></use></svg>
               <div class="folio-dup-copy">
                 <strong id="folio-dup-title">Folio ya registrado localmente</strong>
                 <span id="folio-dup-detail"></span>
               </div>
             </div>
             <button type="button" class="btn btn-xs btn-primary" id="btn-jump-next-folio">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-skip-forward"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-skip-forward"></use></svg>
               <span id="btn-jump-next-folio-text">Usar siguiente disponible</span>
             </button>
           </div>
@@ -315,15 +315,15 @@
                 <button type="button" class="btn btn-xs btn-secondary" id="btn-reseq-all">Renumerar</button>
               </div>
               <button type="button" class="btn btn-xs btn-nn-quick" id="btn-new-nn-patient" title="Agregar un expediente rápido para paciente desconocido o inconsciente (NN) con campos administrativos estándar">
-                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-user-alert"></use></svg>
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-user-alert"></use></svg>
                 <span>Paciente NN</span>
               </button>
               <button type="button" class="btn btn-xs btn-accent" id="btn-audit-all" title="Validar todos los expedientes con el asistente local Ollama">
-                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-clipboard-check"></use></svg>
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-clipboard-check"></use></svg>
                 <span>Validar lote</span>
               </button>
               <button type="button" class="btn btn-xs btn-danger-ghost" id="btn-clear-session" title="Vaciar el lote de expedientes actual">
-                <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-trash"></use></svg>
+                <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-trash"></use></svg>
                 <span>Vaciar lote</span>
               </button>
             </div>
@@ -332,7 +332,7 @@
           <!-- BARRA DE CONTROL Y SUPERVISIÓN -->
           <div class="safety-banner">
             <div class="safety-text">
-              <svg class="icon-md safety-icon" aria-hidden="true"><use href="/static/icons.svg#icon-shield-check"></use></svg>
+              <svg class="icon-md safety-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-shield-check"></use></svg>
               <div>
                 <strong>Captura asistida con supervisión humana obligatoria:</strong>
                 <span id="safety-mode-desc">
@@ -348,7 +348,7 @@
                     <option value="">Sin pestañas SINBA abiertas</option>
                   </select>
                   <button type="button" class="btn btn-xs btn-secondary btn-icon-only" id="btn-refresh-tabs" title="Actualizar pestañas de SINBA abiertas en Microsoft Edge" aria-label="Actualizar pestañas SINBA">
-                    <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+                    <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-refresh"></use></svg>
                   </button>
                   <span class="badge badge-neutral" id="sinba-tab-state-pill">En espera</span>
                 </div>
@@ -428,7 +428,7 @@
             placeholder="Escriba una consulta sobre el expediente seleccionado (Enter para enviar)..."
           ></textarea>
           <button type="submit" class="btn btn-primary" id="btn-send-chat" title="Enviar consulta">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-send"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-send"></use></svg>
             <span>Enviar</span>
           </button>
         </form>
@@ -439,14 +439,14 @@
     <footer class="app-footer" role="contentinfo">
       <div class="footer-left">
         <span class="footer-note">
-          <svg class="icon-sm" aria-hidden="true"><use href="/static/icons.svg#icon-lock"></use></svg>
+          <svg class="icon-sm" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-lock"></use></svg>
           <span>Procesamiento 100% local · Sin transmisión externa de datos clínicos · Supervisión humana obligatoria antes de guardar en SINBA</span>
         </span>
         <span class="footer-copyright">© 2026 Leonel Antonio Parra Guzmán. Todos los derechos reservados.</span>
       </div>
       <div class="footer-links">
         <button type="button" class="footer-link-btn" id="btn-open-terminos">
-          <svg class="icon-sm" aria-hidden="true"><use href="/static/icons.svg#icon-shield"></use></svg>
+          <svg class="icon-sm" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-shield"></use></svg>
           <span>Términos de uso, privacidad y autoría</span>
         </button>
         <span class="footer-version mono" id="footer-version">v1.3.0</span>
@@ -463,7 +463,7 @@
           <p class="drawer-sub" id="editor-subtitle"></p>
         </div>
         <button type="button" class="btn btn-xs btn-ghost" id="btn-close-editor" aria-label="Cerrar panel de edición">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
           <span>Cerrar</span>
         </button>
       </div>
@@ -479,11 +479,11 @@
           </div>
           <div class="nn-profile-actions">
             <button type="button" class="btn btn-xs btn-nn-quick" id="btn-ed-apply-nn" title="Prellenar campos administrativos estándar de Paciente NN / Desconocido y marcar en amarillo los campos por confirmar">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-user-alert"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-user-alert"></use></svg>
               <span>Perfil rápido NN</span>
             </button>
             <button type="button" class="btn btn-xs btn-emerald hidden" id="btn-ed-confirm-nn" title="Confirmar todos los campos administrativos marcados en amarillo">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-check-circle"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-check-circle"></use></svg>
               <span>Confirmar campos NN</span>
             </button>
             <button type="button" class="btn btn-xs btn-ghost hidden" id="btn-ed-clear-nn" title="Quitar modo Paciente NN de este expediente">
@@ -498,11 +498,11 @@
           </div>
           <div class="folio-db-bar-actions">
             <button type="button" class="btn btn-xs btn-emerald" id="btn-ed-mark-confirmado" title="Marcar folio como guardado manualmente y confirmado en SINBA">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-check-circle"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-check-circle"></use></svg>
               <span>Confirmar folio</span>
             </button>
             <button type="button" class="btn btn-xs btn-secondary" id="btn-ed-mark-omitido" title="Marcar folio como omitido en el historial local">
-              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-x-circle"></use></svg>
+              <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-x-circle"></use></svg>
               <span>Marcar omitido</span>
             </button>
           </div>
@@ -679,7 +679,7 @@
           <div class="section-divider">Diagnósticos (CIE-10 · hasta 5 códigos) y Causa Externa</div>
 
           <div class="multi-dx-banner span-3 hidden" id="ed-multi-dx-banner" role="alert">
-            <svg class="icon-md" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+            <svg class="icon-md" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-alert"></use></svg>
             <div class="multi-dx-banner-copy">
               <strong id="ed-multi-dx-title">Múltiples diagnósticos CIE-10 detectados</strong>
               <span id="ed-multi-dx-detail">Capture todos los códigos adicionales en SINBA para evitar registrar únicamente el primero.</span>
@@ -762,17 +762,17 @@
 
       <div class="drawer-footer">
         <button type="button" class="btn btn-accent" id="btn-editor-audit">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-check-circle"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-check-circle"></use></svg>
           <span>Validar expediente</span>
         </button>
         <div class="drawer-footer-right">
           <button type="button" class="btn btn-secondary" id="btn-editor-save">Guardar cambios</button>
           <button type="button" class="btn btn-amber hidden" id="btn-editor-resume">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-refresh"></use></svg>
             <span>Reanudar captura</span>
           </button>
           <button type="button" class="btn btn-emerald" id="btn-editor-fill">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-play"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-play"></use></svg>
             <span>Iniciar captura en SINBA</span>
           </button>
         </div>
@@ -786,7 +786,7 @@
       <div class="modal-header">
         <h2 id="reglas-title">Lineamientos de Captura SINBA (<code>reglas_de_captura_sinba.md</code>)</h2>
         <button type="button" class="btn btn-xs btn-ghost" id="btn-close-reglas">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
           <span>Cerrar</span>
         </button>
       </div>
@@ -800,7 +800,7 @@
       <div class="modal-header">
         <h2 id="updates-title">Versión y Actualizaciones del Sistema</h2>
         <button type="button" class="btn btn-xs btn-ghost" id="btn-close-updates">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
           <span>Cerrar</span>
         </button>
       </div>
@@ -823,15 +823,15 @@
         </div>
         <div class="update-modal-actions">
           <button type="button" class="btn btn-xs btn-secondary" id="btn-modal-check-updates">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-refresh"></use></svg>
             <span>Verificar actualizaciones</span>
           </button>
           <button type="button" class="btn btn-xs btn-primary hidden" id="btn-modal-update-now">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-download"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-download"></use></svg>
             <span>Instalar actualización</span>
           </button>
           <button type="button" class="btn btn-xs btn-emerald" id="btn-modal-upload-zip">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-upload"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-upload"></use></svg>
             <span>Cargar paquete .zip</span>
           </button>
         </div>
@@ -845,13 +845,13 @@
       <div class="modal-header">
         <div class="modal-header-title-wrap">
           <div class="modal-title-inline">
-            <svg class="icon-md modal-accent-icon" aria-hidden="true"><use href="/static/icons.svg#icon-shield"></use></svg>
+            <svg class="icon-md modal-accent-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-shield"></use></svg>
             <h2 id="terminos-title">Política de Uso, Seguridad Institucional y Derechos de Autor</h2>
           </div>
           <p class="drawer-sub" id="terminos-subtitle">Sistema de Asistencia para Captura SINBA · Uso administrativo interno 100% local</p>
         </div>
         <button type="button" class="btn btn-xs btn-ghost hidden" id="btn-close-terminos" aria-label="Cerrar términos">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
           <span>Cerrar</span>
         </button>
       </div>
@@ -914,11 +914,11 @@
     <div class="modal-box modal-box-sm" role="dialog" aria-modal="true" aria-labelledby="dup-folio-title">
       <div class="modal-header">
         <div class="modal-title-inline">
-          <svg class="icon-md dup-modal-icon" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+          <svg class="icon-md dup-modal-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-alert"></use></svg>
           <h2 id="dup-folio-title">Aviso preventivo: Folio ya registrado</h2>
         </div>
         <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-close-dup-modal" aria-label="Cerrar aviso">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
         </button>
       </div>
       <div class="modal-body">
@@ -942,7 +942,7 @@
           <button type="button" class="btn btn-secondary" id="btn-dup-cancel">Cancelar</button>
           <button type="button" class="btn btn-ghost" id="btn-dup-proceed-anyway">Continuar con este folio</button>
           <button type="button" class="btn btn-primary" id="btn-dup-jump-folio">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-skip-forward"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-skip-forward"></use></svg>
             <span id="btn-dup-jump-folio-text">Saltar al siguiente folio</span>
           </button>
         </div>
@@ -956,18 +956,18 @@
       <div class="modal-header">
         <div>
           <div class="modal-title-inline">
-            <svg class="icon-md modal-accent-icon" aria-hidden="true"><use href="/static/icons.svg#icon-list"></use></svg>
+            <svg class="icon-md modal-accent-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-list"></use></svg>
             <h2 id="bitacora-title">Bitácora técnica local de folios</h2>
           </div>
           <p class="drawer-sub" id="bitacora-subtitle">Registro operativo SQLite (sin datos personales ni clínicos)</p>
         </div>
         <div class="modal-header-actions">
           <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-bitacora">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-refresh"></use></svg>
             <span>Actualizar</span>
           </button>
           <button type="button" class="btn btn-xs btn-ghost" id="btn-close-bitacora">
-            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+            <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
             <span>Cerrar</span>
           </button>
         </div>
@@ -998,11 +998,11 @@
     <div class="modal-box modal-box-xs" role="dialog" aria-modal="true" aria-labelledby="clear-batch-title">
       <div class="modal-header">
         <div class="modal-title-inline">
-          <svg class="icon-md modal-accent-icon" aria-hidden="true"><use href="/static/icons.svg#icon-trash"></use></svg>
+          <svg class="icon-md modal-accent-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-trash"></use></svg>
           <h2 id="clear-batch-title">Vaciar lote actual</h2>
         </div>
         <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-close-clear-batch" aria-label="Cancelar vaciado">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
         </button>
       </div>
       <div class="modal-body">
@@ -1028,11 +1028,11 @@
     <div class="modal-box modal-box-xs" role="dialog" aria-modal="true" aria-labelledby="exit-title">
       <div class="modal-header">
         <div class="modal-title-inline">
-          <svg class="icon-md exit-icon" aria-hidden="true"><use href="/static/icons.svg#icon-logout"></use></svg>
+          <svg class="icon-md exit-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-logout"></use></svg>
           <h2 id="exit-title">Finalizar sesión</h2>
         </div>
         <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-close-exit" aria-label="Cancelar cierre">
-          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+          <svg class="icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg?v=1.3.0#icon-close"></use></svg>
         </button>
       </div>
       <div class="modal-body">
@@ -1064,6 +1064,6 @@
   <!-- NOTIFICACIONES -->
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=1.3.0"></script>
 </body>
 </html>
