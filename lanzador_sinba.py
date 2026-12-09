@@ -38,7 +38,7 @@ def _leer_version_local() -> str:
                 return str(data["version"]).strip()
     except Exception:
         pass
-    return "1.2.0"
+    return "1.3.0-beta.1"
 
 
 def _localizar_python_servidor() -> str:
@@ -179,12 +179,13 @@ class LanzadorSinbaApp:
             anchor="w",
         ).pack(fill="x", pady=(1, 0))
 
+        es_beta = "beta" in self.version.lower()
         tk.Label(
             header,
             text=f"v{self.version}",
             font=("Consolas", 9, "bold"),
-            fg="#0F2942",
-            bg="#EBF1F8",
+            fg="#92400E" if es_beta else "#0F2942",
+            bg="#FEF3C7" if es_beta else "#EBF1F8",
             padx=8,
             pady=2,
         ).pack(side="right", anchor="n", padx=(8, 0))

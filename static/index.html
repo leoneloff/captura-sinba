@@ -35,6 +35,7 @@
           <div class="brand-title-row">
             <h1 class="brand-title">Sistema de Asistencia para Captura SINBA</h1>
             <span class="brand-unit-tag">Área de Estadística</span>
+            <span class="brand-beta-tag mono" id="brand-beta-tag" title="Compilación beta aislada · Base local historial_folios_beta.db">v1.3.0-beta.1</span>
           </div>
           <p class="brand-sub">Precisión y agilidad en el registro estadístico de Urgencias.</p>
         </div>
@@ -63,7 +64,7 @@
         <select id="select-ollama-model" class="select-compact" aria-label="Modelo local de Ollama" title="Modelo local sin conexión externa"></select>
 
         <button type="button" class="version-pill-btn" id="btn-open-updates" title="Versión instalada y gestión de actualizaciones">
-          <span id="version-pill-text">v1.2.0</span>
+          <span id="version-pill-text">v1.3.0-beta.1</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-toggle-theme" title="Alternar entre Modo Claro y Modo Oscuro">
@@ -74,6 +75,11 @@
         <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-status" title="Actualizar estado de Microsoft Edge y asistente local">
           <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
           <span>Actualizar estado</span>
+        </button>
+
+        <button type="button" class="btn btn-xs btn-secondary" id="btn-open-bitacora" title="Consultar bitácora técnica local de folios (sin datos clínicos)">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-list"></use></svg>
+          <span>Bitácora</span>
         </button>
 
         <button type="button" class="btn btn-xs btn-secondary" id="btn-open-reglas" title="Consultar lineamientos de captura SINBA">
@@ -233,6 +239,19 @@
               </button>
             </div>
           </div>
+          <div class="folio-dup-banner hidden" id="folio-dup-banner" role="alert">
+            <div class="folio-dup-info">
+              <svg class="icon-md folio-dup-icon" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+              <div class="folio-dup-copy">
+                <strong id="folio-dup-title">Folio ya registrado localmente</strong>
+                <span id="folio-dup-detail"></span>
+              </div>
+            </div>
+            <button type="button" class="btn btn-xs btn-primary" id="btn-jump-next-folio">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-skip-forward"></use></svg>
+              <span id="btn-jump-next-folio-text">Usar siguiente disponible</span>
+            </button>
+          </div>
           <div class="inline-error hidden" id="loader-error" role="alert"></div>
         </section>
 
@@ -388,7 +407,7 @@
           <svg class="icon-sm" aria-hidden="true"><use href="/static/icons.svg#icon-shield"></use></svg>
           <span>Términos de uso, privacidad y autoría</span>
         </button>
-        <span class="footer-version mono" id="footer-version">v1.2.0</span>
+        <span class="footer-version mono" id="footer-version">v1.3.0-beta.1</span>
       </div>
     </footer>
   </div>
@@ -409,6 +428,22 @@
 
       <div class="drawer-body">
         <div id="editor-pause-box" class="pause-box hidden"></div>
+        <div id="editor-folio-db-bar" class="folio-db-bar hidden">
+          <div class="folio-db-bar-info">
+            <span class="badge badge-neutral" id="ed-folio-db-badge">Sin registro local</span>
+            <span class="folio-db-bar-meta" id="ed-folio-db-meta">Control operativo de folio en SQLite local (sin datos clínicos).</span>
+          </div>
+          <div class="folio-db-bar-actions">
+            <button type="button" class="btn btn-xs btn-emerald" id="btn-ed-mark-confirmado" title="Marcar folio como guardado manualmente y confirmado en SINBA">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-check-circle"></use></svg>
+              <span>Confirmar folio</span>
+            </button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btn-ed-mark-omitido" title="Marcar folio como omitido en el historial local">
+              <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-x-circle"></use></svg>
+              <span>Marcar omitido</span>
+            </button>
+          </div>
+        </div>
         <div id="editor-alerts-box" class="alerts-stack"></div>
         <div id="editor-audit-box" class="audit-box hidden"></div>
         <div id="editor-fill-box" class="fill-box hidden"></div>
@@ -673,7 +708,7 @@
         <div class="update-info-grid">
           <div class="info-tile">
             <div class="info-tile-lbl">Versión instalada</div>
-            <div class="info-tile-val mono" id="upd-local-ver">v1.2.0</div>
+            <div class="info-tile-val mono" id="upd-local-ver">v1.3.0-beta.1</div>
           </div>
           <div class="info-tile">
             <div class="info-tile-lbl">Versión disponible</div>
@@ -770,6 +805,90 @@
       <div class="modal-footer terms-footer-accepted hidden" id="terminos-footer-accepted">
         <span class="badge badge-done" id="terminos-accepted-badge">Términos vigentes aceptados en este equipo</span>
         <button type="button" class="btn btn-secondary" id="btn-ok-terminos">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL PREVENTIVO: FOLIO DUPLICADO ANTES DE CAPTURAR -->
+  <div class="modal-backdrop hidden" id="dup-folio-backdrop">
+    <div class="modal-box modal-box-sm" role="dialog" aria-modal="true" aria-labelledby="dup-folio-title">
+      <div class="modal-header">
+        <div class="modal-title-inline">
+          <svg class="icon-md dup-modal-icon" aria-hidden="true"><use href="/static/icons.svg#icon-alert"></use></svg>
+          <h2 id="dup-folio-title">Aviso preventivo: Folio ya registrado</h2>
+        </div>
+        <button type="button" class="btn btn-xs btn-ghost btn-icon-only" id="btn-close-dup-modal" aria-label="Cerrar aviso">
+          <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="alert-item alert-warning" id="dup-folio-summary">
+          Este folio ya aparece registrado en el historial local de captura.
+        </div>
+        <div class="update-info-grid">
+          <div class="info-tile">
+            <div class="info-tile-lbl">Folio actual ocupado</div>
+            <div class="info-tile-val mono" id="dup-modal-folio-actual">—</div>
+          </div>
+          <div class="info-tile">
+            <div class="info-tile-lbl">Siguiente disponible</div>
+            <div class="info-tile-val mono" id="dup-modal-folio-siguiente">—</div>
+          </div>
+        </div>
+        <p class="field-help" id="dup-modal-meta">
+          Verifique en SINBA antes de reutilizar un folio existente para evitar colisiones estadísticas.
+        </p>
+        <div class="dup-modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-dup-cancel">Cancelar</button>
+          <button type="button" class="btn btn-ghost" id="btn-dup-proceed-anyway">Continuar con este folio</button>
+          <button type="button" class="btn btn-primary" id="btn-dup-jump-folio">
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-skip-forward"></use></svg>
+            <span id="btn-dup-jump-folio-text">Saltar al siguiente folio</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL BITÁCORA TÉCNICA LOCAL (SIN PII) -->
+  <div class="modal-backdrop hidden" id="bitacora-backdrop">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="bitacora-title">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title-inline">
+            <svg class="icon-md modal-accent-icon" aria-hidden="true"><use href="/static/icons.svg#icon-list"></use></svg>
+            <h2 id="bitacora-title">Bitácora técnica local de folios</h2>
+          </div>
+          <p class="drawer-sub" id="bitacora-subtitle">Registro operativo SQLite (sin datos personales ni clínicos)</p>
+        </div>
+        <div class="modal-header-actions">
+          <button type="button" class="btn btn-xs btn-secondary" id="btn-refresh-bitacora">
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-refresh"></use></svg>
+            <span>Actualizar</span>
+          </button>
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-close-bitacora">
+            <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#icon-close"></use></svg>
+            <span>Cerrar</span>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="table-wrap">
+          <table class="patients-table bitacora-table">
+            <thead>
+              <tr>
+                <th style="width: 148px;">Fecha y hora</th>
+                <th style="width: 72px;">Nivel</th>
+                <th style="width: 185px;">Evento</th>
+                <th style="width: 98px;">Folio</th>
+                <th>Detalle operativo</th>
+              </tr>
+            </thead>
+            <tbody id="bitacora-tbody">
+              <tr><td colspan="5" class="empty-state">Cargando bitácora técnica...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   </div>

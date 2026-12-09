@@ -16,6 +16,11 @@ venv/
 *.key
 *.pem
 
+# Bases de datos SQLite locales (historial de folios y bitácora técnica)
+*.db
+*.db-wal
+*.db-shm
+
 # Datos clínicos, sesiones y archivos locales sensibles
 sesion_actual.json
 expediente_actual.json

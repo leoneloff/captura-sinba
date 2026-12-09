@@ -19,18 +19,19 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 import zipfile
 
 import aiohttp
-from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+import folio_db
 import llenar_sinba
 import ollama_service
 import pdf_parser
@@ -47,6 +48,8 @@ ARCHIVOS_EXCLUIDOS_UPDATE = {
     "expediente_actual.json",
     "lote_listo.json",
     "config_actualizacion.json",
+    "historial_folios.db",
+    "historial_folios_beta.db",
     ".env",
 }
 CARPETAS_EXCLUIDAS_UPDATE = {
@@ -121,14 +124,18 @@ _exit_code_override: int | None = None
 
 
 def _leer_version_local() -> dict[str, Any]:
-    default = {"version": "1.2.0", "fecha": "", "notas": ""}
+    default = {"version": "1.3.0-beta.1", "canal": "beta", "fecha": "", "notas": ""}
     if not VERSION_PATH.exists():
         return default
     try:
         data = json.loads(VERSION_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            ver = str(data.get("version") or "1.3.0-beta.1").strip()
+            canal_raw = str(data.get("canal") or "").strip().lower()
+            canal = canal_raw if canal_raw in ("beta", "estable") else ("beta" if "beta" in ver.lower() else "estable")
             return {
-                "version": str(data.get("version") or "1.2.0").strip(),
+                "version": ver,
+                "canal": canal,
                 "fecha": str(data.get("fecha") or "").strip(),
                 "notas": str(data.get("notas") or "").strip(),
             }
@@ -139,6 +146,8 @@ def _leer_version_local() -> dict[str, Any]:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    # Inicializar base SQLite operativa local (WAL, aislada por canal)
+    await asyncio.to_thread(folio_db.get_db)
     yield
     # Asegurar persistencia limpia de buffers al terminar el ciclo de vida
     try:
@@ -464,6 +473,34 @@ class ChatRequest(BaseModel):
     model: Annotated[str | None, Field(max_length=120)] = None
 
 
+class FolioVerificarQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mes: Annotated[str, Field(pattern=r"^\d{1,2}$")]
+    anio: Annotated[str, Field(pattern=r"^(\d{2}|20\d{2})$")]
+    consecutivo: Annotated[int, Field(ge=1, le=MAX_FOLIO)]
+    registrar_alerta: bool = False
+
+
+class FolioRegistrarRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mes: Annotated[str, Field(pattern=r"^\d{1,2}$")]
+    anio: Annotated[str, Field(pattern=r"^(\d{2}|20\d{2})$")]
+    consecutivo: Annotated[int, Field(ge=1, le=MAX_FOLIO)]
+    estado: Literal["PRELLENADO", "CONFIRMADO", "OMITIDO"] = "PRELLENADO"
+    hash_pdf: Annotated[str, Field(default="", max_length=16, pattern=r"^[a-fA-F0-9]{0,16}$")]
+    pestana_edge: Annotated[str, Field(default="", max_length=80)]
+    patient_id: Annotated[str | None, Field(default=None, max_length=64)]
+    detalle_operativo: Annotated[str, Field(default="", max_length=160)]
+
+
+class BitacoraQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limite: Annotated[int, Field(default=50, ge=1, le=200)]
+
+
 class PatientPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -557,6 +594,15 @@ async def root():
     return FileResponse(str(STATIC_DIR / "index.html"))
 
 
+async def _adjuntar_estados_folios_db(sesion: dict[str, Any]) -> dict[str, Any]:
+    """Enriquece la respuesta de sesión con estados operativos SQLite sin PII."""
+    respuesta = dict(sesion)
+    folios = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
+    estados = await asyncio.to_thread(folio_db.obtener_estados_folios, folios)
+    respuesta["estados_folios_db"] = estados
+    return respuesta
+
+
 @app.get("/api/status")
 async def api_status():
     async def _check_edge_seguro() -> dict[str, Any]:
@@ -584,9 +630,10 @@ async def api_status():
                 "error": str(exc),
             }
 
-    edge, ollama = await asyncio.gather(
+    edge, ollama, db = await asyncio.gather(
         _check_edge_seguro(),
         ollama_service.obtener_estado_ollama(),
+        asyncio.to_thread(folio_db.get_db),
     )
     return {
         "edge": edge,
@@ -594,6 +641,11 @@ async def api_status():
         "catalogos": pdf_parser.CATALOGOS,
         "pdfs_locales": _listar_pdfs_locales(),
         "captura_en_curso": _EDGE_FILL_LOCK.locked(),
+        "version_info": _leer_version_local(),
+        "folio_db": {
+            "canal": db.canal,
+            "db_archivo": db.db_path.name,
+        },
     }
 
 
@@ -918,6 +970,7 @@ async def api_system_version(force: bool = False):
 
     respuesta = {
         "version_local": local_info["version"],
+        "canal": local_info.get("canal", "estable"),
         "fecha_local": local_info["fecha"],
         "notas_local": local_info["notas"],
         "actualizacion_disponible": False,
@@ -1094,10 +1147,105 @@ async def api_system_shutdown(req: ShutdownRequest | None = Body(default=None)):
     }
 
 
+# ---------------------------------------------------------------------------
+# Historial local de folios (SQLite WAL) y bitácora técnica operativa sin PII
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/folios/verificar")
+async def api_folios_verificar(request: Request):
+    try:
+        params = FolioVerificarQuery(**dict(request.query_params))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    mm = _validar_mes_folio_estricto(params.mes, permitir_vacio=False)
+    aa = _validar_anio_folio_estricto(params.anio, permitir_vacio=False)
+    try:
+        return await asyncio.to_thread(
+            folio_db.verificar_folio,
+            mm,
+            aa,
+            params.consecutivo,
+            params.registrar_alerta,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/folios/registrar")
+async def api_folios_registrar(req: FolioRegistrarRequest):
+    mm = _validar_mes_folio_estricto(req.mes, permitir_vacio=False)
+    aa = _validar_anio_folio_estricto(req.anio, permitir_vacio=False)
+
+    hash_pdf = req.hash_pdf
+    pid_validado: str | None = None
+    if req.patient_id:
+        pid_validado = _validar_patient_id(req.patient_id)
+
+    if not hash_pdf:
+        async with _SESSION_LOCK:
+            ses_actual = _cargar_sesion()
+            hash_pdf = str(ses_actual.get("hash_pdf") or "")[:16]
+
+    try:
+        res = await asyncio.to_thread(
+            folio_db.registrar_folio,
+            mm,
+            aa,
+            req.consecutivo,
+            req.estado,
+            hash_pdf,
+            req.pestana_edge or "Consola Captura SINBA",
+            req.detalle_operativo,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    estados_db: dict[str, Any] = {}
+    async with _SESSION_LOCK:
+        sesion = _cargar_sesion()
+        if pid_validado:
+            for idx, reg in enumerate(sesion.get("registros", [])):
+                if reg.get("id") == pid_validado:
+                    reg["estado_folio_db"] = req.estado
+                    sesion["registros"][idx] = reg
+                    _guardar_sesion_atomico(sesion)
+                    break
+        folios_lote = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
+    if folios_lote:
+        estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    elif res.get("registro"):
+        estados_db[res["registro"]["folio"]] = res["registro"]
+
+    return {
+        **res,
+        "estados_folios_db": estados_db,
+    }
+
+
+@app.get("/api/bitacora")
+async def api_bitacora(request: Request):
+    try:
+        params = BitacoraQuery(**dict(request.query_params))
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    db = await asyncio.to_thread(folio_db.get_db)
+    eventos = await asyncio.to_thread(db.obtener_bitacora_reciente, params.limite)
+    return {
+        "canal": db.canal,
+        "db_archivo": db.db_path.name,
+        "total": len(eventos),
+        "eventos": eventos,
+    }
+
+
 @app.get("/api/session")
 async def api_get_session():
     async with _SESSION_LOCK:
-        return _cargar_sesion()
+        sesion = _cargar_sesion()
+    return await _adjuntar_estados_folios_db(sesion)
 
 
 @app.delete("/api/session")
@@ -1106,7 +1254,7 @@ async def api_clear_session():
         actual = _cargar_sesion()
         vacio = _sesion_vacia(actual.get("mes_folio"), actual.get("anio_folio"))
         _guardar_sesion_atomico(vacio)
-        return vacio
+    return await _adjuntar_estados_folios_db(vacio)
 
 
 @app.post("/api/pdf/parse")
@@ -1153,6 +1301,7 @@ async def api_parse_pdf(
     else:
         raise HTTPException(status_code=400, detail="Seleccione o arrastre un archivo PDF de Hoja Diaria.")
 
+    hash_pdf = folio_db.calcular_hash_pdf(pdf_bytes)
     try:
         sesion = await asyncio.to_thread(
             pdf_parser.extraer_pdf_hojas_urgencias,
@@ -1165,9 +1314,27 @@ async def api_parse_pdf(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Error al procesar el archivo PDF: {exc}") from exc
 
+    sesion["hash_pdf"] = hash_pdf
     async with _SESSION_LOCK:
         _guardar_sesion_atomico(sesion)
-    return sesion
+
+    try:
+        _, _, _, primer_folio = folio_db.construir_folio_operativo(
+            sesion.get("mes_folio") or mm_norm,
+            sesion.get("anio_folio") or aa_norm,
+            consec_inicial,
+        )
+        await asyncio.to_thread(
+            folio_db.registrar_evento_bitacora,
+            "INFO",
+            "SESION_PDF_CARGADA",
+            primer_folio,
+            f"Lote procesado: {sesion.get('total_paginas', 0)} página(s), hash_pdf={hash_pdf}, inicio=#{consec_inicial}.",
+        )
+    except Exception:
+        pass
+
+    return await _adjuntar_estados_folios_db(sesion)
 
 
 @app.post("/api/session/resequence")
@@ -1189,7 +1356,7 @@ async def api_resequence(req: ResequenceRequest):
                 if req.folio_inicial is not None and req.desde_indice == 0:
                     sesion["consecutivo_inicial"] = req.folio_inicial
                 _guardar_sesion_atomico(sesion)
-                return sesion
+                return await _adjuntar_estados_folios_db(sesion)
             raise HTTPException(status_code=400, detail="No hay expedientes cargados en la sesión.")
 
         inicio = max(0, min(req.desde_indice, len(registros) - 1))
@@ -1221,7 +1388,7 @@ async def api_resequence(req: ResequenceRequest):
 
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(registros)
         _guardar_sesion_atomico(sesion)
-        return sesion
+    return await _adjuntar_estados_folios_db(sesion)
 
 
 @app.patch("/api/patients/{patient_id}")
@@ -1283,10 +1450,15 @@ async def api_update_patient(patient_id: str, payload: PatientPatch):
         sesion["registros"][idx] = reg
         sesion["registros"] = pdf_parser.recalcular_duplicados_y_validar_lote(sesion["registros"])
         _guardar_sesion_atomico(sesion)
-        return {
-            "patient": sesion["registros"][idx],
-            "registros": sesion["registros"],
-        }
+        patient_out = dict(sesion["registros"][idx])
+        regs_out = list(sesion["registros"])
+        folios_lote = [str(r.get("folio") or "").strip() for r in regs_out if r.get("folio")]
+    estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    return {
+        "patient": patient_out,
+        "registros": regs_out,
+        "estados_folios_db": estados_db,
+    }
 
 
 @app.post("/api/patients/{patient_id}/audit")
@@ -1404,6 +1576,7 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
     async with _SESSION_LOCK:
         sesion = _cargar_sesion()
         idx, reg = _buscar_registro(sesion, pid)
+        hash_pdf_sesion = str(sesion.get("hash_pdf") or "")[:16]
         if resultado.get("pausado_en_paciente"):
             reg["estado"] = "Requiere revisión manual"
             reg["_estado_manual"] = False
@@ -1418,15 +1591,42 @@ async def _ejecutar_llenado_edge(patient_id: str, req: FillRequest) -> dict[str,
             reg["motivo_pausa_paciente"] = ""
             reg["campos_faltantes_paciente"] = []
             reg["ultimo_llenado"] = resultado
+            reg["estado_folio_db"] = "PRELLENADO"
         sesion["registros"][idx] = reg
         _guardar_sesion_atomico(sesion)
-        return {
-            "ok": bool(resultado.get("ok")),
-            "pausado_en_paciente": bool(resultado.get("pausado_en_paciente")),
-            "resultado": resultado,
-            "patient": reg,
-            "registros": sesion["registros"],
-        }
+        folios_lote = [str(r.get("folio") or "").strip() for r in sesion.get("registros", []) if r.get("folio")]
+        reg_resp = dict(reg)
+        regs_resp = list(sesion["registros"])
+
+    folio_db_res = None
+    if not resultado.get("pausado_en_paciente"):
+        try:
+            mm_reg = str(reg_resp.get("mes_folio") or folio_str[:2])
+            aa_reg = str(reg_resp.get("anio_folio") or folio_str[2:4])
+            consec_reg = int(reg_resp.get("consecutivo") or int(folio_str[4:]))
+            folio_db_res = await asyncio.to_thread(
+                folio_db.registrar_folio,
+                mm_reg,
+                aa_reg,
+                consec_reg,
+                "PRELLENADO",
+                hash_pdf_sesion,
+                f"SINBA-SEUL (Edge {llenar_sinba.CDP_PORT})",
+                "Prellenado automático detenido antes de #bt_guardar.",
+            )
+        except Exception:
+            folio_db_res = None
+
+    estados_db = await asyncio.to_thread(folio_db.obtener_estados_folios, folios_lote)
+    return {
+        "ok": bool(resultado.get("ok")),
+        "pausado_en_paciente": bool(resultado.get("pausado_en_paciente")),
+        "resultado": resultado,
+        "folio_db": folio_db_res,
+        "estados_folios_db": estados_db,
+        "patient": reg_resp,
+        "registros": regs_resp,
+    }
 
 
 @app.post("/api/patients/{patient_id}/fill")

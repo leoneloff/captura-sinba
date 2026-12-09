@@ -520,6 +520,17 @@ code, .mono {
   border: 1px solid var(--badge-navy-border);
 }
 
+.brand-beta-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--badge-warn-bg);
+  color: var(--badge-warn-fg);
+  border: 1px solid var(--pill-warn-border);
+}
+
 .brand-sub {
   margin: 0;
   font-size: 12px;
@@ -897,6 +908,149 @@ input[readonly] {
   color: var(--alert-err-fg);
   font-size: 12.5px;
   font-weight: 500;
+}
+
+/* ALERTA PREVENTIVA DE FOLIO DUPLICADO (RESPONSIVA) */
+.folio-dup-banner {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--alert-warn-bg);
+  border: 1px solid var(--alert-warn-border);
+  border-left: 4px solid var(--amber);
+  color: var(--alert-warn-fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.folio-dup-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.folio-dup-icon {
+  color: var(--amber);
+  margin-top: 1px;
+}
+
+.folio-dup-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+
+.folio-dup-copy strong {
+  color: var(--text);
+}
+
+/* CONTROL DE HISTORIAL DE FOLIO EN TABLA Y EDITOR */
+.folio-db-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.btn-mini-folio {
+  padding: 2px 7px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  transition: all 0.14s ease;
+}
+
+.btn-mini-folio:hover {
+  border-color: var(--navy);
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.btn-mini-folio.is-confirm:hover {
+  border-color: var(--emerald);
+  color: var(--emerald-strong);
+  background: var(--emerald-dim);
+}
+
+.btn-mini-folio.is-omit:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: var(--amber-dim);
+}
+
+.folio-db-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  flex-wrap: wrap;
+}
+
+.folio-db-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 200px;
+}
+
+.folio-db-bar-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.folio-db-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dup-modal-icon {
+  color: var(--amber);
+}
+
+.dup-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bitacora-table td {
+  font-size: 12px;
+  cursor: default;
+}
+
+.bitacora-table tbody tr {
+  cursor: default;
 }
 
 /* BOTONES EJECUTIVOS */
